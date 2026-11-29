@@ -283,13 +283,13 @@ class H3FaceRefinerBridge(FaceRefinerBridge):
 
     def query_checkpoint_inventory(self):
         if self.config().get("model_mode") == "current":
-            return [{"model_types": [], "download_defs": [ASSET_DOWNLOAD_DEF], "model_lora_keys": {}}]
+            return [{"model_types": [], "download_defs": list(ASSET_DOWNLOAD_DEFS), "model_lora_keys": {}}]
         from models.minimax_h3.minimax_h3_handler import REF_TURBO_LORA_KEY
         return [{"model_types": [DEFAULT_MODEL_TYPE], "download_defs": self.query_download_defs(), "model_lora_keys": {DEFAULT_MODEL_TYPE: [REF_TURBO_LORA_KEY]}}]
 
     def query_download_defs(self) -> list[dict[str, Any]]:
         if self.config().get("model_mode") == "current":
-            return [ASSET_DOWNLOAD_DEF]
+            return list(ASSET_DOWNLOAD_DEFS)
         from models.minimax_h3.minimax_h3_handler import REF2VA_PRUNED_ARCHITECTURE, family_handler
 
         model_def = family_handler.query_model_def(REF2VA_PRUNED_ARCHITECTURE, {})
