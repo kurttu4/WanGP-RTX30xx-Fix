@@ -34,6 +34,18 @@ Decoded-media handlers also declare `postprocessing_category`:
   may omit `multipliers`; WanGP then hides the Scale control and serializes the
   bare method id.
 
+## Kandinsky SR 2.0
+
+Choose **Kandinsky ImageSR 2.0** for ×2 or ×4 image enlargement. Creativity
+ranges from 0 to 8. The default, 4, uses the released timestep for each scale.
+One transformer step refines each overlapping 1024-pixel output tile. ImageSR
+uses the shared FLUX.1 VAE and its own transformer, with postprocessor memory
+profile 0 and the shared transformer precision setting. INT8 selects ConvRot.
+Both ImageSR transformer variants download directly to the checkpoint root.
+[ImageSR checkpoint files](https://huggingface.co/DeepBeepMeep/Kandinsky5/tree/main)
+
+Kandinsky Video SR 2.0 is disabled in the upsampler registry.
+
 ## FlashVSR Versions
 
 FlashVSR v1.1 and FlashVSR+ Turbo have separate selections, including their
@@ -203,6 +215,12 @@ compatibility, model exclusions and `method_available(method)` still apply;
 restoring a hidden choice never makes an unavailable method usable. Handlers
 without this hook show all their available methods.
 
+### Queue-time request validation
+
+Spatial, temporal and audio handlers can implement `validate_request(self, value, context)`. Return an empty string to accept the request or a user-facing error message to stop it before queueing. The UI shows the message with `gr.Info`. API callers receive the same validation error.
+
+`value` is the selected method, including its multiplier where applicable. `context.slot` names the setting, such as `spatial_upsampling` or `postprocess_audio`. Read `context.settings` for the available task parameters and `context.source` for the selected media in late postprocessing. `context.input_size()` resolves the visual width and height on demand and returns `None` when the dimensions are unknown. Keep validation read-only and free of model loads or downloads.
+
 ### Long videos: chunk rules
 
 A long video is upsampled a chunk at a time, so that it never has to fit in
@@ -326,6 +344,9 @@ gallery item, and `media_flow` exposes scalar controls for the currently selecte
 Media Flow spatial process. A parameter can still be inferred and passed by
 WanGP when it is absent from a UI context; H3, for example, receives generation
 prompt/reference data without showing redundant controls during generation.
+
+Set `tooltip_label` on a scalar parameter to show its description on hover over
+that label. Clicking the label or pressing Enter while it has focus expands the same help.
 
 The UI shows the parameters of the two selected processors (the spatial one's,
 then the temporal one's) in a fixed set of shared inputs, two per line: sliders,
