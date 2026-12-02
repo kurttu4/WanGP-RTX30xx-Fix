@@ -92,27 +92,42 @@ def owned_query_staged(staged):
     return staged
 
 
-def dense_staged(staged, device, dtype, batch, tokens, heads, kv_heads, dim, force_attention, *, recycle_query=False, split_keys=False):
-    """split_keys: the call packs keys split by chunks of tokens (q / k norms over all heads), which the Fast core cannot: Adaptive
-    serves it instead, the fastest core that can."""
-    if staged is None or staged[0] is not sage2_core:
-        return owned_query_staged(staged) if recycle_query else staged
+def _sagegp_dense_core(device, dtype, batch, queries, keys, heads, kv_heads, dim, *, split_keys=False):
     from shared.kernels import kernel_policy
     quality = kernel_policy.sage2_execution_quality()
-    sage2 = sol3_mode(force_attention or offload.shared_state.get("_attention")) == "sage2"
-    if (_fp4_scores is not None and quality == "fast" and not split_keys and sage2
-            and _fp4_scores.eligible(device, dtype, batch, tokens, tokens, heads, kv_heads, dim)):
-        return _fp4_scores, _fp4_scores.settings(recycle_query)
-    # Precise: SageGP's INT8 kernel, about 8 % faster than the staged Sage2 core at its error (keys split by chunks of tokens keep
-    # the staged Sage2 core)
-    if (_precise is not None and quality == "regular" and not split_keys and sage2 and tokens > 8192 and _routed.supported(device, dtype)
-            and _precise.eligible(batch, tokens, tokens, heads, kv_heads, dim, dtype)):
-        return _precise, {"recycle_query": recycle_query, "int8_scores": True}
-    # Adaptive also serves the calls Fast cannot
-    if (_routed is not None and quality in ("adaptive", "fast") and sage2
-            and _routed.eligible(device, dtype, batch, tokens, tokens, heads, kv_heads, dim)):
-        return _routed, _routed.settings(recycle_query)
+    if (_fp4_scores is not None and quality == "fast" and not split_keys
+            and _fp4_scores.eligible(device, dtype, batch, queries, keys, heads, kv_heads, dim)):
+        return _fp4_scores
+    if (_precise is not None and quality == "regular" and not split_keys and queries > 8192 and _routed.supported(device, dtype)
+            and _precise.eligible(batch, queries, keys, heads, kv_heads, dim, dtype)):
+        return _precise
+    if (_routed is not None and quality in ("adaptive", "fast")
+            and _routed.eligible(device, dtype, batch, queries, keys, heads, kv_heads, dim)):
+        return _routed
+    return None
+
+
+def dense_staged(staged, device, dtype, batch, tokens, heads, kv_heads, dim, force_attention, *, recycle_query=False, split_keys=False):
+    """Fast needs whole keys. Adaptive can also pack keys by chunks of tokens for norms over all heads."""
+    if staged is not None and staged[0] is sage2_core and sol3_mode(force_attention or offload.shared_state.get("_attention")) == "sage2":
+        core = _sagegp_dense_core(device, dtype, batch, tokens, tokens, heads, kv_heads, dim, split_keys=split_keys)
+        if core is not None:
+            settings = {"recycle_query": recycle_query, "int8_scores": True} if core is _precise else core.settings(recycle_query)
+            return core, settings
     return owned_query_staged(staged) if recycle_query else staged
+
+
+SAGEGP_PREFIX = True  # comparison switch: native cached prefixes kept and attended by SageGP's Precise kernel where SageGP serves sage2
+
+
+def prefix_staged(staged, device, dtype, head_dim, batch):
+    """The staged core of a native cached prefix (attention_kit.cache_prefix and the calls attending it): SageGP's Precise kernel
+    (shared.sagegp_prefix) in place of the staged Sage2 core where SageGP serves the sage2 mode, else staged. It reads only conditions
+    that stay the same during a generation and the prefix's batch, so that the prefix and every call attending it choose alike."""
+    if not SAGEGP_PREFIX or _precise is None or staged is None or staged[0] is not sage2_core:
+        return staged
+    from shared import sagegp_prefix
+    return (sagegp_prefix, sagegp_prefix.prefix_settings(None, device, False)) if sagegp_prefix.eligible(device, dtype, head_dim, batch) else staged
 
 
 def kv_first_staged(staged, tensors, force_attention):
@@ -130,10 +145,6 @@ def kv_first_staged(staged, tensors, force_attention):
 # Keep these out of get_attention_modes() so they never appear in the main
 # application attention configuration.
 ATTENTION_MODE_AVAILABILITY = {
-    "sol": {
-        "installed": triton_installed or sparsegp_backend is not None,
-        "supported": torch.cuda.is_available() and sol_core.classic_available(torch.device("cuda", torch.cuda.current_device())),
-    },
     "veda": {
         "installed": triton_installed,
         "supported": triton_installed and major >= 8 and not torch.version.hip,
@@ -144,11 +155,6 @@ ATTENTION_MODE_AVAILABILITY = {
     },
 }
 
-
-try:
-    from xformers.ops import memory_efficient_attention
-except ImportError:
-    memory_efficient_attention = None
 
 try:
     import flash_attn_interface
@@ -327,6 +333,28 @@ def _sdpa_requires_math(query, attention_mask):
     return torch.cuda.get_device_properties(query.device).gcnArchName.split(":", 1)[0] in ("gfx1100", "gfx1151")
 
 
+
+_CUDNN_FIRST = [SDPBackend.CUDNN_ATTENTION, SDPBackend.FLASH_ATTENTION, SDPBackend.EFFICIENT_ATTENTION, SDPBackend.MATH]
+
+
+def cudnn_pays(query):
+    """Whether cuDNN's fused attention is worth taking for an HND call: from 2048 query rows. It builds a plan for each new geometry (25-40 ms
+    on an RTX 5090, shared by the layers of a pass) and only gains from thousands of rows (slower than the memory-efficient kernel on 300
+    causal rows, even on 1024, 2.4x faster on 32k): decoding steps and short prompts never pay a plan. Shapes only: a call's kernel does not
+    depend on the calls before it (CUDA graphs replay what eager runs)."""
+    return query.shape[-2] >= 2048
+
+
+def sdpa_backends(query, attention_mask):
+    """The kernels PyTorch's SDPA may pick for a call, in order. NVIDIA: cuDNN's fused attention first, where PyTorch accepts the call and
+    it pays (cudnn_pays; Windows builds have no flash SDPA: their default, the memory-efficient kernel, is 2.3-2.5x slower than cuDNN on
+    an RTX 5090, with the same errors); the others as PyTorch orders them."""
+    if _sdpa_requires_math(query, attention_mask):
+        return sdpa_kernel(SDPBackend.MATH)
+    if query.is_cuda and torch.version.hip is None and cudnn_pays(query):
+        return sdpa_kernel(_CUDNN_FIRST, set_priority=True)
+    return nullcontext()
+
 @torch.compiler.disable()
 def sdpa_wrapper(
         qkv_list,
@@ -343,7 +371,7 @@ def sdpa_wrapper(
     v = v.transpose(1,2)
     if attention_mask != None:
         attention_mask = attention_mask.transpose(1,2)
-    with sdpa_kernel(SDPBackend.MATH) if _sdpa_requires_math(q, attention_mask) else nullcontext():
+    with sdpa_backends(q, attention_mask):
         o = F.scaled_dot_product_attention(q, k, v, attn_mask=attention_mask, is_causal=causal, scale=softmax_scale, dropout_p=dropout_p).transpose(1,2)
     del q, k ,v
     qkv_list.clear()
@@ -358,17 +386,10 @@ def _attention_modes():
     ret = ["sdpa", "auto"]
     if flash_attn != None:
         ret.append("flash")
-    if memory_efficient_attention != None:
-        ret.append("xformers")
     if sageattn_varlen_wrapper != None:
         ret.append("sage")
     if sageattn2 != None and sageattention_version().startswith("2") :
         ret.append("sage2")
-    if torch.cuda.is_available():
-        device = torch.device("cuda", torch.cuda.current_device())
-        if sparge_core.staged_settings(device, 128, block_size=sparge_core.radial_geometry(device, 128)):
-            ret.append("radial")
-
     if sageattn3 != None or sagegp_ready:  # with SageGP, its Fast mode serves sage3 (sage_gp_redirect)
         ret.append("sage3")
     if sagegp_ready or find_spec("sagegp") is not None:
@@ -433,7 +454,7 @@ def get_current_cuda_architecture(device=None):
     return major * 10 + minor
 
 
-_SAGE_ATTENTION_MODES = {"sage", "sage2", "sage3", "sageadaptative", "radial"}
+_SAGE_ATTENTION_MODES = {"sage", "sage2", "sage3", "sageadaptative"}
 
 
 def resolve_attention_mode(attention_mode=None, disable_sage_pre_ada=False):
@@ -496,7 +517,7 @@ def _masked_staged(mode, device, dtype, head_dim, scale_v):
 
 
 def sage_staged(device, head_dim, force_attention=None, masked=False, *, dtype=None, tokens=0, batch=1,
-                sol3_prefix_tokens=0, sol3_suffix_tokens=0, sol_tau=None):
+                sol3_prefix_tokens=0, sol3_suffix_tokens=0, sol_tau=None, sol_blocks=None):
     """Projection stages for the selected attention. Sol needs the real geometry to choose its packed
     kernels or its dense short-sequence path. Sparge takes a per-group block map in HND layout."""
     attn = force_attention or offload.shared_state["_attention"]
@@ -508,11 +529,11 @@ def sage_staged(device, head_dim, force_attention=None, masked=False, *, dtype=N
         attn = offload.shared_state.get("_attention_fallback") or get_default_attention_mode()
     if dtype is not None and not masked and (attn == "sol3" or attn == "sol" and batch == 1 and sol_tau is not None):
         settings = sol_core.staged_settings(device, head_dim, dtype, tokens, prefix=sol3_prefix_tokens, suffix=sol3_suffix_tokens,
-                                            classic=attn == "sol", tau=sol_tau if attn == "sol" else sol_core.routing_tau())
+                                            classic=attn == "sol", tau=sol_tau if attn == "sol" else sol_core.routing_tau(), blocks=sol_blocks)
         if settings is not None:
             return sol_core, settings
         attn = get_default_attention_mode()
-    attn = get_default_attention_mode() if attn in ("sol", "vdn", "radial") else attn
+    attn = get_default_attention_mode() if attn in ("sol", "vdn") else attn
     if attn in sparge_core.MODES.values():
         settings = sparge_core.staged_settings(device, head_dim, attn) if masked else None
         return None if settings is None else (sparge_core, settings)
@@ -564,7 +585,7 @@ def launch_waves(device, head_dim, force_attention=None, masked=False):
     block-sparse attentions, and where the probe cannot run now or found no waves."""
     from shared.kernels import launch_waves as waves
     attn = force_attention or offload.shared_state["_attention"]
-    if attn in sparge_core.MODES.values() or not masked and sol3_mode(attn) in ("sol", "sol3", "chipmunk", "veda", "vsa"):
+    if attn in sparge_core.MODES.values() or not masked and sol3_mode(attn) in ("sol", "sol3", "veda", "vsa"):
         return None
     staged = sage_staged(device, head_dim, force_attention, masked)
     rows = None
@@ -590,7 +611,7 @@ def launch_waves(device, head_dim, force_attention=None, masked=False):
                 return lambda: core.staged_attention(query, [staged_q, staged_k, staged_v], settings, mask)
             return stage
     else:
-        attn = get_default_attention_mode() if attn in ("auto", "sol", "vdn", "radial") else attn
+        attn = get_default_attention_mode() if attn in ("auto", "sol", "vdn") else attn
         width, identity = head_dim, f"{attn} d{head_dim}"
 
         def prepare(most):
@@ -667,7 +688,7 @@ def _constrained_attention(qkv, mask, causal, window, q_lens, k_lens, scale, dro
             return core.staged_attention(torch.empty_like(rows), [packed_q, packed_k, packed_v], settings, mask).transpose(1, 2)
         if mask is None and not causal and mode != "sdpa" and not deterministic:
             return sparse_kernels.dense(query, k, v, causal=causal, scale=scale, dropout=dropout)
-        with sdpa_kernel(SDPBackend.MATH) if _sdpa_requires_math(query, mask) else nullcontext():
+        with sdpa_backends(query, mask):
             return F.scaled_dot_product_attention(query, k, v, attn_mask=mask, is_causal=causal, scale=scale,
                                                   dropout_p=dropout, enable_gqa=heads != k.size(1))
 
@@ -713,6 +734,7 @@ def pay_attention(
     sol3_prefix_tokens=0,
     sol3_suffix_tokens=0,
     sol_tau=None,
+    sol_blocks=None,
 ):
     global _HEAD_DIM_SDPA_WARNED
     # format : torch.Size([batches, tokens, heads, head_features])
@@ -741,7 +763,7 @@ def pay_attention(
                 q.dtype == k.dtype == v.dtype and q.dtype in (torch.float16,torch.bfloat16) and not deterministic):
             settings = sol_core.staged_settings(q.device, q.size(-1), q.dtype, q.size(1), scale=softmax_scale,
                                                 prefix=sol3_prefix_tokens, suffix=sol3_suffix_tokens,
-                                                classic=mode == "sol", tau=sol_tau if mode == "sol" else sol_core.routing_tau())
+                                                classic=mode == "sol", tau=sol_tau if mode == "sol" else sol_core.routing_tau(), blocks=sol_blocks)
             if settings is not None:
                 del q, k, v
                 return sol_core.attention(qkv_list, settings, recycle_q=recycle_q)
@@ -773,26 +795,20 @@ def pay_attention(
     if len(k) != batch: k = k.expand(batch, -1, -1, -1)
     if len(v) != batch: v = v.expand(batch, -1, -1, -1)
     if q.device.type == "mps": q, k, v = q.contiguous(), k.contiguous(),v.contiguous()
-    if attn == "chipmunk":
-        from src.chipmunk.modules import SparseDiffMlp, SparseDiffAttn
-        from src.chipmunk.util import LayerCounter, GLOBAL_CONFIG
     dense_call = (attention_mask is None and not causal and not dropout_p and softmax_scale is None
                   and window_size == (-1, -1) and q_lens is None and k_lens is None)
     if (attn == "sage2" and dense_call and sageattn2 is not None and k.shape == v.shape
             and q.device == k.device == v.device and q.shape[-1] == k.shape[-1]):
-        core = None
-        if _fp4_scores is not None and _fp4_scores.eligible(q.device, q.dtype, batch, lq, lk, q.size(2), k.size(2), q.size(3)):
-            core = _fp4_scores
-        elif _routed is not None and _routed.eligible(q.device, q.dtype, batch, lq, lk, q.size(2), k.size(2), q.size(3)):
-            core = _routed
-        elif (_wide is not None and q.shape[-1] == 256 and q.shape == k.shape and all(x.stride(-1) == 1 for x in (q, k, v))
-              and _wide.preferred(q.device, q.dtype, batch, lq, lk, q.size(2), k.size(2), q.size(3))):
+        geometry = q.device, q.dtype, batch, lq, lk, q.size(2), k.size(2), q.size(3)
+        core = _sagegp_dense_core(*geometry)
+        if (core is None and q.shape[-1] == 256 and q.shape == k.shape and all(x.stride(-1) == 1 for x in (q, k, v))
+                and fp4_geometry(*geometry, force_attention=attn)):
             core = _wide
         if core is not None:
             projections = [q, k, v]
             del q, k, v
-            return core.attention_owned(projections, recycle_q=recycle_q).to(out_dtype)
-    if attn == "radial": attn = get_default_attention_mode()
+            options = {"int8_scores": True} if core is _precise else {}
+            return core.attention_owned(projections, recycle_q=recycle_q, **options).to(out_dtype)
     # a block recorded for a CUDA graph: Sage 3 kernels, which are not known to run on PyTorch's current stream, give way to Sage 2
     if attn == "sage3" and sageattn2 is not None and cuda_graphs.recording(): attn = "sage2"
     attn = sage_gp_redirect(attn)[0]  # a mode set without the generation's redirect (its quality then stays the configured one)
@@ -936,20 +952,6 @@ def pay_attention(
 
     # output
 
-    elif attn=="xformers":
-        from xformers.ops.fmha.attn_bias import BlockDiagonalPaddedKeysMask
-        if k_lens == None and q_lens == None:
-            x = memory_efficient_attention(q, k, v )
-        elif k_lens != None and q_lens == None:
-            attn_mask = BlockDiagonalPaddedKeysMask.from_seqlens([lq] * b , lk , list(k_lens) ) 
-            x = memory_efficient_attention(q, k, v, attn_bias= attn_mask )
-        elif b == 1:
-            szq = q_lens[0].item() if q_lens != None else lq
-            szk = k_lens[0].item() if k_lens != None else lk
-            attn_mask = BlockDiagonalPaddedKeysMask.from_seqlens([szq, lq - szq ] , lk , [szk, 0] ) 
-            x = memory_efficient_attention(q, k, v, attn_bias= attn_mask )
-        else:
-            assert False
     x = x.type(out_dtype)
     if final_padding > 0:
         x = torch.cat([x, torch.empty( (x.shape[0], final_padding, *x.shape[-2:]), dtype= x.dtype, device=x.device  ) ], 1)
