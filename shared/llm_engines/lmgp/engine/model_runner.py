@@ -208,6 +208,8 @@ class ModelRunner:
         self.use_triton_sampling = _TRITON and not bool(getattr(hf_config, "_prompt_enhancer_safe_legacy", False))
         self.block_size = config.kvcache_block_size
         self.kv_layout = kvf.layout_of(config)  # None: BF16 cache; otherwise the body formats and exact overlays
+        if self.kv_layout is not None and getattr(model_object, "_lm_engine_ring_rows", False):
+            self.kv_layout = self.kv_layout.with_row_rings()  # its attention starts each row's exact range at the row's own position: twice the ring's slots
         self.enforce_eager = config.enforce_eager
         self.world_size, self.rank = 1, 0  # one process on one GPU
         if torch.cuda.is_available():
@@ -466,7 +468,8 @@ class ModelRunner:
         graph_vars["real"].fill_(rows)
         draft_features = self._draft_feature_buffer(graph_vars, size, register=False)
         set_context(True, graph_vars["cu_seqlens_q"], graph_vars["cu_seqlens_k"], size, self.config.max_model_len, graph_vars["slot_mapping"], None, graph_vars["block_tables"],
-                    has_previous_state=context.has_previous_state, overlay_mapping=graph_vars["overlay_mapping"], overlay_base=graph_vars["overlay_base"], ring_start=graph_vars["ring_start"])
+                    has_previous_state=context.has_previous_state, overlay_mapping=graph_vars["overlay_mapping"], overlay_base=graph_vars["overlay_base"], ring_start=graph_vars["ring_start"],
+                    real_rows=graph_vars["real"])
         try:
             with cuda_graphs.scope(gated=False):
                 cuda_graphs.run(self.model, graph_vars["input_ids"], graph_vars["positions"], graph_vars["outputs"], graph_vars["real"], draft_features, method="lm_engine_prompt_forward")
@@ -719,6 +722,7 @@ class ModelRunner:
             "emitted_tokens": int(stats["emitted_tokens"]),
             "drafted_by_position": [int(value) for value in stats["drafted_by_position"]],
             "accepted_by_position": [int(value) for value in stats["accepted_by_position"]],
+            "lookup_windows": int(stats["lookup_windows"]), "lookup_drafted": int(stats["lookup_drafted"]), "lookup_accepted": int(stats["lookup_accepted"]),  # the windows of drafts copied from the text
             "sequence_tokens": int(sequence_tokens),
             "mtp_cache_tokens": int(mtp_cache_tokens),
             "sync_delta": int(mtp_cache_tokens) - max(0, int(sequence_tokens) - 1),
@@ -1335,14 +1339,14 @@ class ModelRunner:
         """The exact overlays of positions [0, count) that were cached from other sequences (prefix cache): requantized from the body."""
         layout, page = self.kv_layout, self.block_size
         sink = layout.sink_tokens(page)
-        positions = torch.cat((torch.arange(0, min(count, sink)), torch.arange(max(count - layout.recent_tokens, sink), count)))
+        positions = torch.cat((torch.arange(0, min(count, sink)), torch.arange(max(count - layout.slots, sink), count)))
         seq.ring_high = max(seq.ring_high, count)
         if positions.numel() == 0:
             return
         device = self.kv_overlay.device
         table = torch.tensor(seq.block_table, dtype=torch.long)
         pages, slots = table[positions // page].to(device), (positions % page).to(device)
-        rows = (seq.overlay_slot * layout.overlay_rows(page) + torch.where(positions < sink, positions, sink + (positions & (layout.recent_tokens - 1)))).to(device)
+        rows = (seq.overlay_slot * layout.overlay_rows(page) + torch.where(positions < sink, positions, sink + (positions & (layout.slots - 1)))).to(device)
         for component, fmt in enumerate((layout.k, layout.v)):
             mins = self.kv_min_views[component]
             values = kvf.dequantize_heads(self.kv_views[component][:, pages, slots], self.kv_cache_scales[component][:, pages, slots], None if mins is None else mins[:, pages, slots], fmt)
@@ -1383,7 +1387,7 @@ class ModelRunner:
                 if seq.ring_high < start:
                     self._fill_overlays_from_body(seq, start)
                 positions = torch.arange(start, end, dtype=torch.int32)
-                mapping.append(base + torch.where(positions < sink, positions, sink + (positions & (layout.recent_tokens - 1))))
+                mapping.append(base + torch.where(positions < sink, positions, sink + (positions & (layout.slots - 1))))
                 seq.ring_high = max(seq.ring_high, end)
             else:
                 mapping.append(torch.full((end - start,), -1, dtype=torch.int32))
@@ -2307,6 +2311,10 @@ class ModelRunner:
         state[1].sync(seq.token_ids)
         return state[1].propose(count)
 
+    def _text_repeats(self, seq: Sequence) -> bool:
+        """Whether the text repeats at this point of the sequence, for the runners that take it into account (BlockDraftRunner)."""
+        return False
+
     def _observe_window(self, rows: int, started: float, accepted: int) -> None:
         milliseconds = 1000.0 * (time.perf_counter() - started)
         stats = self.speculative_stats
@@ -2321,7 +2329,7 @@ class ModelRunner:
             stats["lookup_windows"] += 1
             stats["lookup_drafted"] += rows - 1
             stats["lookup_accepted"] += accepted
-        if rows > 1:
+        if rows > 1 and not lookup:  # (the drafter's own drafts: copied ones say nothing of its long chain)
             stats["recent_accepted"] = _LONG_CHAIN_FADE * stats["recent_accepted"] + accepted
             stats["recent_verified"] = _LONG_CHAIN_FADE * stats["recent_verified"] + min(accepted + 1, rows - 1)
         costs = self._draft_costs()
@@ -2346,19 +2354,39 @@ class ModelRunner:
         ratio = self._draft_costs().pass_ratio(usual, long, _LONG_CHAIN_SAMPLES)
         return _LONG_CHAIN_RATE if ratio is None else long_chain_rate(usual, long, round(ratio, 2), getattr(self.model, "_lm_engine_long_chain_floor", 0.0))
 
-    def _record_long_chain(self, usual: int, long: int, context: int) -> None:
-        """Once both pass lengths are measured: whether the long chain can pay on this machine, for the next loads (chain_verdicts). A verdict
-        against it leaves it, and the graphs of its windows, out of them: it is taken from a short context only."""
+    def _verdict_key(self) -> str:
+        """The key of this machine's verdict on the long chain for the share of the model's experts in VRAM now ("" without a key)."""
+        base = self.model._prompt_enhancer_long_chain_key
+        if not base:
+            return ""
+        from mmgp import runtime
+        return chain_verdicts.with_residency(base, runtime.resident_experts(self.model))
+
+    def _long_chain_allowed(self, key: str) -> bool:
+        """Whether a pass may take the long chain: no verdict for the experts in VRAM now (key: it is measured), or one for it. A verdict
+        against it holds for its range of experts in VRAM only: the other ranges measure their own."""
+        verdict = chain_verdicts.verdict(key) if key else None
+        if verdict is None or verdict["pays"]:
+            return True
+        announced = self.__dict__.setdefault("_long_chain_refused", set())
+        if key not in announced:
+            announced.add(key)
+            print(f"[Deepy / Prompt Enhancer] Long draft chain left out ({key.rsplit('|', 1)[-1] if '|' in key else 'this model'}): a pass with its drafts was measured at {verdict['ratio']:.2f} times one with the usual drafts ({verdict['date']}).")
+        return False
+
+    def _record_long_chain(self, usual: int, long: int, context: int, key: str) -> None:
+        """Once both pass lengths are measured in the range of experts in VRAM of key: whether the long chain pays there on this machine,
+        for the passes and the loads that follow (chain_verdicts). A verdict against it is taken from a short context only."""
         costs = self._draft_costs()
-        if costs.verdict_recorded or not self.model._prompt_enhancer_long_chain_key:
+        if not key or key in costs.verdict_recorded:
             return
-        ratio = costs.pass_ratio(usual, long, _LONG_CHAIN_SAMPLES)
+        ratio = costs.pass_ratio(usual, long, _LONG_CHAIN_SAMPLES, key)
         if ratio is None:
             return
-        costs.verdict_recorded = True
+        costs.verdict_recorded.add(key)
         pays = ratio * (usual + 1) < long + 1
         if pays or context <= chain_verdicts.SHORT_CONTEXT:
-            chain_verdicts.record(self.model._prompt_enhancer_long_chain_key, ratio, pays, context)
+            chain_verdicts.record(key, ratio, pays, context)
 
     def _chain_drafts(self, seq: Sequence, draft_state: dict, draft_count: int, start_position: int, cache_length: int, rejection_sampling: bool, threshold: float):
         """The drafts of a window read from mapped RAM (layers/draft_chain.py): a proposal that ignores the sampler's rules, which the verification of the window applies. threshold: the confidence a draft must reach to go out."""
@@ -2633,16 +2661,16 @@ class ModelRunner:
             max_drafts = min(max_drafts, max(1, int(getattr(self.model, "_prompt_enhancer_speculative_sampling_tokens", max_drafts))))
         stats = self.speculative_stats
         long_drafts = min(self._max_speculative_draft_tokens, self._long_chain_tokens())
-        confident = None
+        confident = verdict_key = None  # verdict_key: the range of experts in VRAM whose long chain verdict this pass measures
         if long_drafts > max_drafts and getattr(self.model, "_lm_engine_measured_drafts", False) and getattr(self.model.mtp, "confident_drafts", False):
             confident = self._confident_drafts()
             max_drafts = confident.span(long_drafts, seq.top_k != 1)  # the chain the count is chosen from, once its drafts' probabilities are known
         elif long_drafts > max_drafts and getattr(self.model, "_lm_engine_measured_drafts", False):
             max_drafts = self._measured_drafts().choose(long_drafts)  # an automatic count of a drafter whose block comes in one pass: 0 to all its drafts, by what they bring here
-        elif long_drafts > max_drafts:
-            self._record_long_chain(max_drafts, long_drafts, len(seq))
-            if stats["recent_accepted"] >= self._long_chain_rate(max_drafts, long_drafts) * stats["recent_verified"] > 0:
-                max_drafts = long_drafts  # predictable text (a tool call, code, a list): the drafts beyond the usual chain are accepted too, often enough for what they cost here
+        elif long_drafts > max_drafts and self._long_chain_allowed(verdict_key := self._verdict_key()):
+            self._record_long_chain(max_drafts, long_drafts, len(seq), verdict_key)
+            if stats["recent_accepted"] >= self._long_chain_rate(max_drafts, long_drafts) * stats["recent_verified"] > 0 or self._text_repeats(seq):
+                max_drafts = long_drafts  # predictable text (a tool call, code, a list, a text written again): the drafts beyond the usual chain are accepted too, often enough for what they cost here
         tree = self._speculative_tree()
         if tree is not None and remaining_tokens > tree.depth and seq.last_block_num_tokens + tree.size - 1 <= self.block_size:
             return self._run_tree_pass(seq, sample_params)  # its rows fit the last KV page and its longest path the token budget
@@ -2653,6 +2681,7 @@ class ModelRunner:
         profile = self._start_mtp_stage_profile()
         start_position = len(seq) - 1 + int(getattr(seq, "position_offset", 0) or 0)
         stage_started = pass_started = time.perf_counter()
+        self._window_limit = min(long_drafts, remaining_tokens - 1, self.block_size - seq.last_block_num_tokens - 1)  # the most drafts this round may verify (drafts copied from the text take them whatever the drafter's count)
         draft_tokens, mtp_cache_length, draft_distributions = self._build_mtp_drafts(seq, sample_params, draft_count, start_position, profile=profile)
         self._mark_mtp_stage_profile(profile, 1, "draft", stage_started)
         if len(draft_tokens) > 1 and not self._window_lookup:
@@ -2661,6 +2690,8 @@ class ModelRunner:
             self._cancel_mtp_stage_profile(profile)
             return self._run_native_mtp_target_token(seq, sample_params)
         window_confidences = None
+        if self._window_lookup:  # drafts copied from the text: their count is theirs (WindowCosts.lookup_rows)
+            confident = None
         if confident is not None and getattr(self, "_draft_confidences", None) is not None:
             # the window's count from its drafts' probabilities: one readback of the chain's few values, before the verification it sizes
             values = torch.cat((self._draft_confidences[:len(draft_tokens)], self._draft_valid_length.reshape(1).to(self._draft_confidences.dtype))).tolist()
@@ -2703,7 +2734,7 @@ class ModelRunner:
         if window_confidences is not None:
             confident.observe(window_confidences, len(draft_tokens), accepted_count, seq.top_k != 1)
         if not self._window_lookup:
-            self._draft_costs().observe_pass(len(draft_tokens), 1000.0 * (time.perf_counter() - pass_started))
+            self._draft_costs().observe_pass(len(draft_tokens), 1000.0 * (time.perf_counter() - pass_started), verdict_key)
             self._measured_drafts().observe_pass(len(draft_tokens), 1000.0 * (time.perf_counter() - pass_started))
         stage_started = time.perf_counter()
         self._commit_speculative_target_state(len(emitted), len(draft_tokens) + 1)

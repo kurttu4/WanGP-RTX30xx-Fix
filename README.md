@@ -12,7 +12,7 @@ WanGP is a one-stop super app for open-source generative models: create videos, 
 | Modality | Supported models |
 | --- | --- |
 | **Video** | **Wan 2.1/2.2** and derived models, **MiniMax H3** (including **pi-H3** and **Viggle**), **LTX-2/2.3/2.5**, **Hunyuan Video 1/1.5**, **LongCat Video / Avatar**, **Kandinsky 5/6**, **LTX Video**, **MAGI-2**, **MAGI-Human** |
-| **Image** | **Fibo 2.0**, **FLUX 1/2** and derived models, **FLUX.3 Klein**, **MOSS Image / Edit**, **Krea 2**, **Qwen Image / Edit / Layered**, **Qwen Image 2.1**, **Z-Image**, **SenseNova U1.5/U1.6**, **Ideogram 4**, **HiDream O1**, **Ming Image 0.1/0.2 Design / Design-Layer**, **MiniMax H3-Image / P-H3-Image** |
+| **Image** | **Fibo 2.0**, **FLUX 1/2** and derived models, **FLUX.3 Klein**, **MOSS Image / Edit**, **Krea 2**, **Qwen Image / Edit / Layered**, **Qwen Image 2.1**, **Z-Image**, **SenseNova U1.5/U1.6**, **Ideogram 4 / 4.6**, **HiDream O1**, **Ming Image 0.1/0.2 Design / Design-Layer**, **MiniMax H3-Image / P-H3-Image** |
 | **Speech / TTS** | **Fish Audio Drama 3**, **MOSS-TTS v1.5**, **Qwen3 TTS**, **MiniMax H3 Voice Clone**, **OmniVoice**, **Index TTS 2/2.5**, **KugelAudio**, **Chatterbox**, **ZONOS3 Mini**, **AuK / AuK Flash**, **DramaBox Audio**, **Scenema Audio** |
 | **Music / sound effects** | **ACE-Step 1.0/1.5/XL**, **HeartMuLa**, **YuE2**, **MiniMax Music 3**, **Stable Audio 3** |
 | **Transcription** | **Nemotron 3.5 Transcribe** |
@@ -99,6 +99,18 @@ WanGP is a one-stop super app for open-source generative models: create videos, 
 
 
 ## 🔥 Latest Updates
+
+## 10th of December 2026: WanGP v21.10 - It's Real Time, Baby!
+
+- **Vidu S3 Edit — Realtime Edits**: change your outfit or background **live**, at **30 fps at 480p on an RTX 5090**, or around **14 fps at 1376×768 with NVFP4** using *WanGP ultra optimized engine*. Guide the makeover with up to **two reference images**, or edit existing videos while preserving their motion and soundtrack.
+
+  Click the **live button under Control Video**, then **Generate**. For 30 fps, choose **Real Time, Unlock FPS**, **LightVAE** and **Memory Profile 1 or 3**, with enough VRAM to keep the model loaded. For better edits, use the **Prompt Enhancer** after starting the camera or loading your video.
+
+- **Ideogram v4.6**: generate and edit images in **12 steps**, about **3× faster than v4**, with **half the model memory**. Use **Magic Prompt** to build structured **JSON prompts**, or arrange elements visually with the **Prompt Helper**. No curly-brace wrestling required! **Snapback** preserves untouched areas of the main reference image; turn it off for a full restyle.
+
+- **H3 Reference Compression**: up to **2× faster Ref2VA generation** with control videos or reference images. Enable **Custom Settings > Compress Control Video and Reference Frames** to skip static and repeated content. Start with **On**; **Strong** can lose detail in busy scenes. Off by default; requires **Step Skipping > No Skipping**.
+
+- **Qwen4 — Reads Faster**: **Deepy and Showrunner** read long contexts **about 2× faster**, with short follow-up reads **up to nearly 3× faster** once warmed up, when the model fits in VRAM. Gains depend on prompt length and available memory.
 
 ## 7th of December 2026: WanGP v21.01 - The Alpha and the Omega
 
