@@ -23,7 +23,7 @@ from shared.utils import live_stream
 from shared.utils.phase_progress import generation_progress, set_phase_status
 from shared.utils.text_encoder_cache import TextEncoderCache
 from .avatar_audio import AUDIO_RATE, CHUNK_SAMPLES, CHUNK_TOKENS, HEAD_SAMPLES, HEAD_TOKENS, AvatarAudio, DacEncoder, chunk_audio, live_audio_features, load_audio
-from .avatar_backbone import BODY_FRAMES, SINK_CHUNKS, SINK_FRAMES, TIMESTEPS, WINDOW_CHUNKS, Rows, ViduS3AvatarBackbone, audio_table, video_table
+from .avatar_backbone import BODY_FRAMES, CAPTION_BUCKET, SINK_CHUNKS, SINK_FRAMES, TIMESTEPS, WINDOW_CHUNKS, Rows, ViduS3AvatarBackbone, audio_table, video_table
 from .avatar_refiner import ViduS3AvatarRefiner
 from .captions import build_avatar_caption, parse_timeline
 from .vidu_s3_model import FPS, LIGHT_DECODER_FILE, PROGRESS_SECONDS, ViduS3EditingModel, ViduS3TextEncoder, backbone_preset, model_resolution
@@ -42,7 +42,7 @@ class ViduS3AvatarModel(ViduS3EditingModel):
         self._interrupt = self._early_stop = False
         self._vae_scale, self._tables = None, {}
         files = list(model_filename)
-        config = json.loads(open(fl.locate_file(model_def["config_file"]), encoding="utf-8").read())
+        config = json.loads(open(model_def["config_file"], encoding="utf-8").read())  # (a file of WanGP, as the other models' configs: never in the checkpoint folders)
         with init_empty_weights():
             self.backbone = ViduS3AvatarBackbone(config["backbone"])
             self.refiner = ViduS3AvatarRefiner(config["refiner"])
@@ -61,7 +61,8 @@ class ViduS3AvatarModel(ViduS3EditingModel):
             save_quantized_model(self.backbone, model_type, files[0], torch.bfloat16, None)
             save_quantized_model(self.refiner, model_type, files[1], torch.bfloat16, None, submodel_no=2)
         folder = fl.locate_folder("wav2vec")
-        self.wav2vec = Wav2Vec2Model.from_pretrained(folder, torch_dtype=torch.bfloat16, device_map="cpu").eval().requires_grad_(False)
+        # (no SpecAugment masking: its training-only masked_spec_embed, absent from the checkpoint, is not created nor reported as missing)
+        self.wav2vec = Wav2Vec2Model.from_pretrained(folder, torch_dtype=torch.bfloat16, device_map="cpu", mask_time_prob=0.0, apply_spec_augment=False).eval().requires_grad_(False)
         self.extractor = Wav2Vec2FeatureExtractor.from_pretrained(folder)
         self.text_encoder = ViduS3TextEncoder(text_encoder_filename, fl.locate_folder(model_def["text_encoder_folder"]), torch.bfloat16)
         self.text_encoder_cache = TextEncoderCache()
@@ -74,7 +75,7 @@ class ViduS3AvatarModel(ViduS3EditingModel):
 
     def _portrait_latent(self, image, height, width):
         """The portrait resized to height x width (bicubic, as released) -> its latent (1, channels, 1, height / 16, width / 16)."""
-        pixels = torch.from_numpy(np.array(image.resize((width, height), Image.Resampling.BICUBIC))).permute(2, 0, 1).float().div_(127.5).sub_(1)
+        pixels = torch.from_numpy(np.array(image.resize((width, height), Image.Resampling.BICUBIC))).to(self.device).permute(2, 0, 1).float().div_(127.5).sub_(1)  # (on the GPU: CPU tensor work wakes PyTorch's CPU threads)
         return self._encode_image(pixels)
 
     def _refine(self, video, audio, state):
@@ -226,7 +227,7 @@ class ViduS3AvatarModel(ViduS3EditingModel):
             refs = current = tuple(instruction["refs"]) or current
             new_segments.append((start, end, instruction["text"], list(refs)))
             new_refs.append(refs)
-            new_captions.append(build_avatar_caption(instruction["text"], len(refs), min(instruction["seconds"], end - start), continuing=True))
+            new_captions.append(build_avatar_caption(instruction["text"], len(refs), min(instruction["seconds"], end - start), continuing=True, listening=instruction.get("listening", False)))
             start = end
         for ref in {ref for refs in new_refs for ref in refs}:
             while len(latents) < ref:  # an image a viewer added
@@ -329,7 +330,10 @@ class ViduS3AvatarModel(ViduS3EditingModel):
             tokens = [latent.shape[-2] * latent.shape[-1] for latent in latents]
             head = self._portrait_latent(portrait, lr_height, lr_width)
             frame = (lr_height // 16) * (lr_width // 16)
-            self.backbone.open_cache(frame, max(len(embedding) for embedding in embeddings.values()), max(sum(tokens[ref - 1] for ref in refs) for refs in segment_refs), self.device, q8, cache_key)
+            # live: room for two caption buckets from the start, so that a longer caption given later (an avatar's lines run 250-300 tokens)
+            # does not make new caption buffers, which drops the blocks' CUDA graphs (reserve)
+            caption_rows = max(max(len(embedding) for embedding in embeddings.values()), 2 * CAPTION_BUCKET if live else 0)
+            self.backbone.open_cache(frame, caption_rows, max(sum(tokens[ref - 1] for ref in refs) for refs in segment_refs), self.device, q8, cache_key)
             state["reference_rows"] = 0
             state["reference"] = self._portrait_latent(portrait, 2 * lr_height, 2 * lr_width)
             decode_stream = self.vae.decode_stream((2 * lr_height, 2 * lr_width), decode_tile)
