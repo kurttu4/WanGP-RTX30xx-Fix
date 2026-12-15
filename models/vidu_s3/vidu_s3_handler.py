@@ -2,9 +2,11 @@
 import torch
 
 from models.help_shared import merge_help
+from shared.config_groups import is_legacy_selection
 from shared.utils.hf import build_hf_url
+from shared.utils.live_edit import edit_co_tenants, editing_options, kv_cache_setting, prepare_fps, vae_files, video_decoder_configs
 from .enhancer import VIDU_S3_AVATAR_ENHANCER_PROMPT, VIDU_S3_AVATAR_VISION_PROMPT, VIDU_S3_ENHANCER_PROMPT, VIDU_S3_VISION_PROMPT
-from .infos import VIDU_S3_AVATAR_HELP, VIDU_S3_DECODER_INFOS, VIDU_S3_EDITING_HELP, VIDU_S3_TEXT_ENCODER_INFOS
+from .infos import VIDU_S3_AVATAR_HELP, VIDU_S3_EDITING_HELP, VIDU_S3_TEXT_ENCODER_INFOS
 
 VIDU_S3_REPO = "DeepBeepMeep/Vidu-S3"
 EDITING_MINI = "vidu_s3_editing_mini"
@@ -18,20 +20,39 @@ def text_encoder_url(suffix):
 
 
 def text_encoder_configs():
-    """The Text Encoder choice (the first config group, the Video Decoder the second): Auto follows the Text Encoder Quantization setting."""
-    return {"_name": "Text Encoder", "_default_label": "Auto (Text Encoder Quantization)", "_infos": VIDU_S3_TEXT_ENCODER_INFOS,
+    """Auto follows the Text Encoder Quantization setting."""
+    return {"_id": "text_encoder", "_name": "Text Encoder", "_default_label": "Auto (Text Encoder Quantization)", "_infos": VIDU_S3_TEXT_ENCODER_INFOS,
             TEXT_ENCODER_W4A8: {"name": "T5Gemma W4A8 (4-bit)", "text_encoder_URLs": [text_encoder_url("w4a8")]}}
 
 
-# the cached frames' keys and values of the causal backbones, kept in VRAM as far as it allows and in RAM beyond whatever the choice
-KV_CACHE_SETTING = {"id": "kv_cache", "name": "KV Cache", "label": "KV Cache (Keys and Values of the Frames Already Made)", "type": "dropdown", "default": "bf16",
-                    "choices": [("16-bit: Exact", "bf16"), ("INT8: Half the Memory, Slightly Different Result", "int8")]}
+def video_configs(*, avatar=False):
+    encoder = {"_id": "video_encoder", "_name": "Video Encoder", "_default_label": "Wan 2.2 (Original)"}
+    if avatar:
+        encoder.update({
+            "_infos": "With full refinement the last frame guides the next half-second of motion. Tiny VAE encodes that frame faster. "
+                      "Portrait and reference images always use Wan 2.2. Direct mode skips feedback.",
+            "tiny": {"name": "Tiny VAE (Feedback)", "video_encoder": "tiny"},
+        })
+    else:
+        encoder.update({
+            "_infos": "Each update encodes the input video and the last edited frame that guides the next update (feedback). "
+                      "Tiny VAE speeds up either or both. It can change motion or fine detail. Reference images always use Wan 2.2.",
+            "tiny": {"name": "Tiny VAE (Input and Feedback)", "video_encoder": "tiny"},
+            "tiny_source": {"name": "Tiny VAE (Input Only)", "video_encoder": "tiny_source"},
+            "tiny_feedback": {"name": "Tiny VAE (Feedback Only)", "video_encoder": "tiny_feedback"},
+        })
+    return {"video_encoder": "wan", "video_decoder": "light", "system_configs": text_encoder_configs(),
+            "system_configs2": encoder, "system_configs3": video_decoder_configs(avatar=avatar)}
 
 
 class family_handler:
     @staticmethod
     def query_supported_types():
         return [EDITING_MINI, AVATAR_MINI]
+
+    @staticmethod
+    def query_retired_files(model_type):
+        return ["vidu_s3_avatar_mini_nvfp4_mixed.safetensors"] if model_type == "vidu_s3_avatar_mini_nvfp4" else []
 
     @staticmethod
     def query_family_maps():
@@ -57,28 +78,15 @@ class family_handler:
             "group": "vidu_s3",
             "fps": 24,
             "frames_minimum": 5,
-            "frames_steps": 4,
-            "latent_size": 4,
+            "frames_steps": 1,  # the editor pads and trims a partial final update
+            "latent_size": 1,
             "frames_selection_maximum": 24 * 600 + 1,
             "sliding_window": False,
             "cuda_graphs": ["transformer", "transformer2"],
             "guidance_max_phases": 0,
             "lock_inference_steps": True,
             "no_negative_prompt": True,
-            "keep_frames_video_guide_not_supported": True,
-            "skip_video_guide_preprocess": True,  # the model reads the Control Video itself, chunk after chunk (shared.utils.live_stream)
-            "streaming_output": True,  # each edited chunk is shown live (a video gallery item playing the stream), the recording is the output
-            # DLSS applied by the model to each chunk it makes (the live view and the recording show it); the only upsamplers offered
-            "model_upsamplers": {"spatial": ["dlss5"], "temporal": ["dlssg"]},
-            "camera_guide": True,
-            "supports_early_stop": True,  # Early Stop ends the edit and keeps what was edited (Abort keeps nothing)  # the Control Video input offers the cameras of the machine (shared.gradio.camera_picker), read live by the model
-            # a video file read on its own clock: frames skipped while the edit is slower than real time (cameras always give their newest frames)
-            "custom_settings": [{"id": "frame_skipping", "name": "Pace", "label": "Pace and Frame Rate (Real Time: Frames Skipped Evenly When the Edit Is Slower)", "type": "dropdown", "default": "off",
-                                 "choices": [("Every Frame at 24 fps (Slower than Real Time)", "off"), ("Real Time, up to 24 fps", "on"),
-                                             ("Real Time, Unlock FPS (Up to the Video's or Camera's Own Frame Rate)", "unlock")]},
-                                # figures in the upper left corner of the live view (not of the recording)
-                                {"id": "live_stats", "name": "Stats Overlay", "label": "Stats Overlay (Live View: FPS, Time per Chunk, Speed)", "type": "dropdown", "default": "off",
-                                 "choices": [("Off", "off"), ("On", "on")]}, KV_CACHE_SETTING],
+            **editing_options(),
             "guide_custom_choices": {
                 "choices": [("Edit the Control Video", "UV"), ("Edit the Control Video with Reference Images", "UVI")],
                 "default": "UV",
@@ -99,10 +107,7 @@ class family_handler:
             "text_prompt_enhancer_instructions": VIDU_S3_ENHANCER_PROMPT, "video_prompt_enhancer_instructions": VIDU_S3_ENHANCER_PROMPT,
             "text_prompt_enhancer_max_tokens": 1536, "video_prompt_enhancer_max_tokens": 1536,
             "image_prompt_enhancer_vision_instructions": VIDU_S3_VISION_PROMPT,
-            "video_decoder": "light",
-            "system_configs": text_encoder_configs(),
-            "system_configs2": {"_name": "Video Decoder", "_default_label": "LightVAE (real time)", "_infos": VIDU_S3_DECODER_INFOS,
-                                "full": {"name": "Wan 2.2 VAE (higher quality)", "video_decoder": "full"}},
+            **video_configs(),
         }
         extra_model_def.update(model_def)
         return merge_help(extra_model_def, VIDU_S3_EDITING_HELP)
@@ -131,8 +136,8 @@ class family_handler:
             # the refiner's at small sizes only (avatar_model.REFINER_GRAPH_FRAME_TOKENS)
             "cuda_graphs": ["transformer", "transformer2"],
             "streaming_output": True,  # each 0.5 s chunk is shown live (a video gallery item playing the stream), the recording is the output
-            # DLSS applied by the model to each chunk it makes (the live view and the recording show it); the only upsamplers offered
-            "model_upsamplers": {"spatial": ["dlss5"], "temporal": ["dlssg"]},
+            # Applied as each chunk is made, for both live view and the recording.
+            "model_upsamplers": {"spatial": "realtime", "temporal": "realtime"},
             "supports_early_stop": True,
             "image_prompt_types_allowed": "S",  # the portrait: the first frame
             "any_audio_prompt": True,
@@ -141,7 +146,7 @@ class family_handler:
             # the live view plays the driving audio with its frames (a file's: a live microphone is never played back, it would echo)
             "custom_settings": [{"id": "live_audio", "name": "Live Audio", "label": "Live Audio (Play the Driving Audio in the Live View: Smooth When the Video Is Made in Real Time, as at 480p)",
                                  "type": "dropdown", "default": "off", "choices": [("Off", "off"), ("On", "on")]},
-                                KV_CACHE_SETTING],
+                                kv_cache_setting(q4=True)],
             "video_length_not_limited_by_audio": True,  # the model stops with its audio itself (a live microphone's placeholder is one second long)
             "image_ref_choices": {"choices": [("No Reference Image", ""), ("Reference Images (Outfits, Props, Backgrounds)", "I")], "letters_filter": "I", "default": "",
                                   "label": "Reference Images"},
@@ -158,25 +163,27 @@ class family_handler:
             "image_prompt_enhancer_vision_instructions": VIDU_S3_AVATAR_VISION_PROMPT,
             "text_encoder_folder": TEXT_ENCODER_FOLDER,
             "text_encoder_URLs": [text_encoder_url(suffix) for suffix in ("bf16", "int8_convrot")],
-            "video_decoder": "light",
-            "system_configs": text_encoder_configs(),
-            "system_configs2": {"_name": "Video Decoder", "_default_label": "LightVAE (real time)", "_infos": VIDU_S3_DECODER_INFOS,
-                                "full": {"name": "Wan 2.2 VAE (higher quality)", "video_decoder": "full"}},
+            **video_configs(avatar=True),
         }
         extra_model_def.update(model_def)
         return merge_help(extra_model_def, VIDU_S3_AVATAR_HELP)
 
     @staticmethod
+    def resolve_runtime_model_def(model_def, server_config):
+        from .avatar_options import resolve_files
+        return resolve_files(model_def)
+
+    @staticmethod
     def query_model_files(computeList, base_model_type, model_def=None):
-        light = model_def["video_decoder"] == "light"  # the LightVAE decoder only when chosen (the full one is in the Wan 2.2 VAE file)
+        model_def = model_def or {}
         avatar = base_model_type == AVATAR_MINI
         return [
             *([{"repoId": VIDU_S3_REPO, "sourceFolderList": ["vidu_s3"], "fileList": [["vidu_s3_dac_encoder_fp32.safetensors"]]},
                {"repoId": "DeepBeepMeep/Wan2.1", "sourceFolderList": ["wav2vec"], "fileList": [["config.json", "feature_extractor_config.json", "model.safetensors",
                 "preprocessor_config.json", "special_tokens_map.json", "tokenizer_config.json", "vocab.json"]]}] if avatar else []),
-            {"repoId": VIDU_S3_REPO, "sourceFolderList": [TEXT_ENCODER_FOLDER] + (["vidu_s3"] if light else []),
-             "fileList": [["config.json", "generation_config.json", "special_tokens_map.json", "tokenizer.json", "tokenizer.model", "tokenizer_config.json"]]
-                         + ([["vidu_s3_lightvae_decoder_bf16.safetensors"]] if light else [])},
+            {"repoId": VIDU_S3_REPO, "sourceFolderList": [TEXT_ENCODER_FOLDER],
+                "fileList": [["config.json", "generation_config.json", "special_tokens_map.json", "tokenizer.json", "tokenizer.model", "tokenizer_config.json"]]},
+            *vae_files(model_def),
             {"repoId": "DeepBeepMeep/Wan2.2", "sourceFolderList": [""], "fileList": [["Wan2.2_VAE.safetensors"]]},
         ]
 
@@ -187,26 +194,54 @@ class family_handler:
             from .avatar_model import ViduS3AvatarModel as Model
         else:
             from .vidu_s3_model import ViduS3EditingModel as Model
-        model = Model(model_filename, model_def, text_encoder_filename, dtype=dtype, VAE_dtype=VAE_dtype, save_quantized=save_quantized, model_type=model_type)
-        pipe = {"transformer": model.backbone, "transformer2": model.refiner, "text_encoder": model.text_encoder.model, "vae": model.vae.model}
+        options = {"avatar_options": model_def.get("avatar_options")} if base_model_type == AVATAR_MINI else {}
+        model = Model(model_filename, model_def, text_encoder_filename, dtype=dtype, VAE_dtype=VAE_dtype, save_quantized=save_quantized, model_type=model_type, **options)
+        pipe = {"transformer": model.backbone}
+        if model.refiner is not None:
+            pipe["transformer2"] = model.refiner
+        pipe["text_encoder"] = model.text_encoder.model
+        pipe["vae"] = model.vae.model
         if base_model_type == AVATAR_MINI:  # the audio encoders run once per video, before the chunks
             pipe.update({"audio_encoder": model.wav2vec, "dac_encoder": model.dac})
-        # the backbone, refiner and VAE run one after the other for every chunk: they stay loaded together (the text encoder leaves VRAM);
-        # their residency follows the memory profile (its budgets and VRAM preload)
-        co_tenants = {"transformer": ["transformer2", "vae"], "transformer2": ["transformer", "vae"], "vae": ["transformer", "transformer2"]}
-        if base_model_type == AVATAR_MINI:  # a live audio source is encoded chunk by chunk, between them: its encoders (< 1 GB) stay beside them
-            chunk_models = ["transformer", "transformer2", "vae", "audio_encoder", "dac_encoder"]
+            # A live audio source is encoded between chunks. Its encoders stay beside the avatar stages.
+            chunk_models = [name for name in pipe if name != "text_encoder"]
             co_tenants = {name: [other for other in chunk_models if other != name] for name in chunk_models}
-        return model, {"pipe": pipe, "coTenantsMap": co_tenants}
+        else:
+            co_tenants = edit_co_tenants(pipe, not model.full_decoder, kwargs.get("profile"), kwargs.get("vram_preload"))
+        plan = {"pipe": pipe, "coTenantsMap": co_tenants}
+        if base_model_type == AVATAR_MINI and kwargs.get("profile") == 4 and model.refinement != "full":
+            # At the small app sizes, reserve a fraction of the card for hot blocks. Deepy may be loading at this
+            # instant, so instantaneous free VRAM is unrelated to the room the avatar will have during its turn.
+            from mmgp import runtime
+            pixels = (model_def.get("avatar_options") or {}).get("pixels", 0)
+            if 0 < pixels <= 256 * 832:
+                budget = (runtime.vram_capacity() * 3 // 8) >> 20
+                plan["budgets"] = {"transformer": max(100, budget)}
+        return model, plan
 
     @staticmethod
     def fix_settings(base_model_type, settings_version, model_def, ui_defaults):
-        if settings_version < 2.85:  # the Text Encoder choice became the first config group, the Video Decoder the second
-            decoder, encoder, third, user = (str(ui_defaults.get("config", "")).split(",") + [""] * 4)[:4]
-            ui_defaults["config"] = ",".join((encoder, decoder, third, user)).rstrip(",")
+        if is_legacy_selection(ui_defaults.get("config")):
+            # Positional saves predate Video Encoder. Before 2.85 Video Decoder was first.
+            text, video, decoder, user = (str(ui_defaults["config"]).split(",") + [""] * 4)[:4]
+            if settings_version < 2.85 and (text == "full" or video == TEXT_ENCODER_W4A8):
+                text, video = video, text
+            if video == "full" and not decoder:
+                video, decoder = "", video
+            ui_defaults["config"] = ",".join((text, video, decoder, user)).rstrip(",")
+        if base_model_type == EDITING_MINI:
+            settings = ui_defaults.get("custom_settings") or {}
+            # Imported jobs can inherit the current version before this hook runs.
+            if settings_version < 2.87 or "frame_skipping" in settings:
+                if "frame_skipping" in settings:
+                    ui_defaults["custom_settings"] = {key: value for key, value in settings.items() if key != "frame_skipping"}
+                if ui_defaults.get("force_fps") in (None, "", "auto"):
+                    ui_defaults["force_fps"] = "control"
 
     @staticmethod
     def validate_generative_settings(base_model_type, model_def, inputs):
+        if base_model_type == EDITING_MINI:
+            prepare_fps(inputs)
         inputs.update({"guidance_scale": 1.0, "num_inference_steps": 3 if base_model_type == AVATAR_MINI else 2})
 
     @staticmethod
@@ -222,5 +257,6 @@ class family_handler:
             "num_inference_steps": 2,
             "video_length": 241,
             "resolution": "1920x1088",
-            "custom_settings": {"frame_skipping": "off", "live_stats": "off", "kv_cache": "bf16"},
+            "force_fps": "control",
+            "custom_settings": {"live_stats": "off", "kv_cache": "bf16"},
         })

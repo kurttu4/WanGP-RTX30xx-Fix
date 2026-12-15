@@ -1,5 +1,5 @@
 # Copyright (c) 2026 DeepBeepMeep - part of WanGP, WanGP Community License 2.0 (see LICENSE.txt)
-"""Upsamplers a model applies itself to the frames it makes, model def "model_upsamplers": {"spatial": [methods], "temporal": [methods]}.
+"""Upsamplers a model applies itself to the frames it makes. Each model_upsamplers slot accepts "realtime" or explicit method IDs.
 WanGP offers only these methods in the model's Post Processing tab (Late Post Processing keeps all of them), passes the chosen values to
 generate() as model_upsampling and does not run them afterwards. The model opens a ModelUpsampling, which asks each chosen upsampler's
 handler for a stream of frames (open_stream), and hands it its frames a chunk at a time: a model that streams its output (a live view)
@@ -13,13 +13,28 @@ import threading
 import numpy as np
 import torch
 
+from .processor_status import handler_method_available, handler_realtime
+
 SLOTS = ("spatial", "temporal")
 
 
 def allowed_methods(model_def, slot: str) -> set[str] | None:
-    """The methods the model runs for a slot (None: the model runs none, WanGP offers all of them)."""
+    """Resolve at menu or validation time so extensions registered after model discovery participate."""
     methods = model_def.get("model_upsamplers", {}).get(slot)
-    return None if methods is None else set(methods)
+    if methods != "realtime":
+        return None if methods is None else set(methods)
+    if slot == "spatial":
+        from . import spatial_upsamplers as spatial
+        handlers = spatial.upsampler_handlers(spatial.UPSAMPLER_TYPE_POSTPROCESSING)
+    else:
+        from . import temporal_upsamplers as temporal
+        handlers = temporal.registered_temporal_upsamplers()
+    allowed = set()
+    for handler in handlers:
+        definition = handler.query_upsampler_def() if slot == "spatial" else handler.query_temporal_upsampler_def()
+        if handler_realtime(handler, definition):
+            allowed.update(method for _, method in definition["methods"] if handler_method_available(handler, method))
+    return allowed
 
 
 def _split(value, slot: str):
@@ -49,6 +64,36 @@ def take(model_def, spatial_upsampling: str, temporal_upsampling: str, spatial_p
     return request, "", ""
 
 
+class SpatialStreamHandoff:
+    """One explicit, sequential transfer to a replacement stream, never a global worker pool.
+    Set successor before closing the producer. Wait for close before opening the successor.
+    Release an unclaimed stream if the replacement exits early.
+    """
+    def __init__(self):
+        self.successor = self.pending = None
+
+    def take(self, key):
+        if self.pending is None:
+            return None
+        previous, stream = self.pending
+        self.pending = None
+        if key == previous and not getattr(stream, "closed", False):
+            try:
+                stream.restart()  # reset flow and temporal history, keep the worker
+                return stream
+            except Exception:
+                stream.release()
+                raise
+        stream.release()
+        return None
+
+    def release(self):
+        if self.pending is not None:
+            _, stream = self.pending
+            self.pending = None
+            stream.release()
+
+
 class ModelUpsampling:
     """The model's frames through the chosen upsamplers, temporal then spatial (WanGP's order), on a thread and a CUDA stream of their own:
     publish() queues a chunk (waiting while `depth` chunks are queued) and returns; each processed chunk goes to sink(frames, times,
@@ -59,6 +104,8 @@ class ModelUpsampling:
         from postprocessing import spatial_upsamplers, temporal_upsamplers
 
         self.streams, self.sink, self.error, self.closed = [], sink, None, False
+        self.handoff = request.get("spatial_handoff") if request["spatial"] and not request["temporal"] else None
+        self.fps_in, self.on_chunk = fps, None  # optional observer of source times and output count, once per input chunk
         try:
             if request["temporal"]:
                 handler = temporal_upsamplers.find_temporal_upsampler(request["temporal"])
@@ -66,7 +113,11 @@ class ModelUpsampling:
                 width, height, fps = self.streams[-1].output_width, self.streams[-1].output_height, fps * self.streams[-1].frame_multiplier
             if request["spatial"]:
                 handler = spatial_upsamplers.find_postprocessing_upsampler(request["spatial"])
-                self.streams.append(handler.open_stream(request["spatial"], width, height, fps, request["spatial_parameters"]))
+                reused = None
+                if self.handoff is not None:
+                    self.stream_key = (request["spatial"], width, height, fps, request["spatial_parameters"])
+                    reused = self.handoff.take(self.stream_key)
+                self.streams.append(reused if reused is not None else handler.open_stream(request["spatial"], width, height, fps, request["spatial_parameters"]))
                 width, height = self.streams[-1].output_width, self.streams[-1].output_height
             for stream in self.streams:
                 stream.warmup()
@@ -105,11 +156,14 @@ class ModelUpsampling:
                     continue
                 frames, times, captures = work
                 try:
+                    source_times = times
                     times, captures = self._times(len(frames), times, captures)  # (the output frames')
                     shown = 0
 
                     def deliver(piece):  # the last upsampler's frames, handed on as they are made (the live view's latency)
                         nonlocal shown
+                        if not shown and self.on_chunk is not None and source_times is not None:
+                            self.on_chunk(source_times, len(times), self.fps_in)
                         self.sink(piece) if times is None else self.sink(piece, times[shown:shown + len(piece)], None if captures is None else captures[shown:shown + len(piece)])
                         shown += len(piece)
                     with torch.inference_mode():
@@ -143,6 +197,11 @@ class ModelUpsampling:
                     break
         self.queue.put(None)
         self.thread.join()
+        # The old sink has received the last frame. Only the spatial processor can
+        # cross this boundary, never the timestamps, CUDA stream, queue or sink.
+        if (not abort and self.error is None and self.handoff is not None and self.handoff.successor is not None
+                and self.handoff.successor.pending is None and callable(getattr(self.streams[0], "restart", None))):
+            self.handoff.successor.pending = self.stream_key, self.streams.pop()
         self._release()
         if not abort and self.error is not None:
             raise self.error
