@@ -14,6 +14,7 @@ _welcome_message = f" WanGP v{WanGP_version} - Copyright (c) 2024-2026 DeepBeepM
 tqdm.write(f"\033[1m\033[93m{_welcome_message:*^100}\033[0m")
 
 os.environ["GRADIO_LANG"] = "en"
+os.environ["XFORMERS_IGNORE_FLASH_VERSION_CHECK"] = "1"
 # Keep Triton's existing fusion default explicit; per-kernel flags and user overrides still apply.
 os.environ.setdefault("TRITON_DEFAULT_FP_FUSION", "1")
 # ROCm: without it, SDPA silently falls back to the math kernel on GPUs where AOTriton is still marked experimental
@@ -249,7 +250,7 @@ PRESERVE_MEDIA_ON_SETTINGS_IMPORT = True
 # collection with H3 loaded. Every MMGP offload release unfreezes them, so that the models it releases are collected; they are set aside
 # again at the start of the next generation. Cyclic garbage of objects frozen that are not released through MMGP waits for that release.
 GC_FREEZE_LOADED_MODELS = True
-XFORMERS_IGNORE_FLASH_VERSION_CHECK=1
+
 lock = threading.Lock()
 current_task_id = None
 task_id = 0
