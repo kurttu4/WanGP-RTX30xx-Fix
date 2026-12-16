@@ -249,7 +249,7 @@ PRESERVE_MEDIA_ON_SETTINGS_IMPORT = True
 # collection with H3 loaded. Every MMGP offload release unfreezes them, so that the models it releases are collected; they are set aside
 # again at the start of the next generation. Cyclic garbage of objects frozen that are not released through MMGP waits for that release.
 GC_FREEZE_LOADED_MODELS = True
-
+XFORMERS_IGNORE_FLASH_VERSION_CHECK=1
 lock = threading.Lock()
 current_task_id = None
 task_id = 0
