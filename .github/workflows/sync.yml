@@ -2,7 +2,7 @@ name: Auto Sync Fork
 
 on:
   schedule:
-    - cron: '0 0 * * *'
+    - cron: 0 0 * * * # Каждое воскресенье в 00:00 UTC (02:00 по Киеву)
   workflow_dispatch:
 
 permissions:
@@ -17,20 +17,37 @@ jobs:
         with:
           fetch-depth: 0
 
-      - name: Merge upstream changes
+      - name: Merge upstream changes safely
         run: |
+          set -euo pipefail
           git config user.name "github-actions[bot]"
-          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
           git remote add upstream https://github.com/deepbeepmeep/WanGP.git
           git fetch upstream main
-          # Мержим только файлы, игнорируя папку .github (где лежат воркфлоу)
-          git merge upstream/main -X theirs --no-edit --no-commit
-          git reset HEAD .github/
-          git checkout .github/
-          # git commit -m "Auto-sync with upstream" || echo "No changes to commit"
-          # git push origin main
-          if git commit -m "Auto-sync with upstream"; then
+
+          # Проверяем, есть ли вообще новые коммиты в upstream
+          if git merge-base --is-ancestor upstream/main HEAD; then
+            echo "Already up to date."
+            exit 0
+          fi
+
+          # Обычный merge без -X theirs: твои правки остаются, обновления добавляются
+          if git merge upstream/main --no-edit --no-commit; then
+            # Сохраняем локальную папку .github (не перезаписываем свой sync.yml и не падаем по правам GITHUB_TOKEN)
+            git reset HEAD -- .github/
+            git checkout HEAD -- .github/
+
+            if git diff --cached --quiet; then
+              echo "No changes outside .github"
+              exit 0
+            fi
+
+            git commit -m "Auto-sync with upstream/main"
             git push origin main
           else
-            echo "No changes to commit"
+            # Если ты и автор поменяли одни и те же строки — отменяем слияние, чтобы не сломать репозиторий
+            git merge --abort
+            echo "::error::Merge conflict detected! Sync manually to keep your changes."
+            exit 1
           fi
