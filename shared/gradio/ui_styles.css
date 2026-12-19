@@ -972,3 +972,53 @@ div.wangp-postprocessing-slot:not(.postprocess *) { border: 1px solid var(--bord
 .wangp-postprocessing-parameters, .wangp-postprocessing-parameters > .form { flex-wrap: wrap !important; }
 .wangp-postprocessing-parameters > .form { flex: 1 1 100% !important; }
 .wangp-postprocessing-parameters .wangp-postprocessing-parameter { flex: 1 1 calc(50% - var(--layout-gap)) !important; min-width: calc(50% - var(--layout-gap)) !important; }
+
+/* Multi-row thumbnail strip in the main output gallery (max 10 per row, larger icons) */
+#gallery:has(.preview),
+#gallery .gallery-container:has(> .preview) {
+    height: auto !important;
+    min-height: 450px;
+}
+#gallery .gallery-container:has(> .preview) > .grid-wrap {
+    display: none !important;
+}
+#gallery .gallery-container > .preview {
+    position: relative !important;
+    height: auto !important;
+    min-height: 450px;
+}
+#gallery .gallery-container > .preview > .media-button {
+    height: 390px !important;
+    flex: 0 0 auto;
+}
+#gallery .gallery-container > .preview > .thumbnails {
+    position: static !important;
+    display: flex !important;
+    flex-wrap: wrap !important;
+    justify-content: center !important;
+    align-content: flex-start !important;
+    gap: 8px !important;
+    width: 100% !important;
+    max-width: calc(10 * 56px + 9 * 8px + 16px) !important;
+    margin-inline: auto !important;
+    box-sizing: border-box !important;
+    height: auto !important;
+    max-height: 220px !important;
+    overflow-x: visible !important;
+    overflow-y: auto !important;
+    padding: 10px 8px !important;
+}
+#gallery .gallery-container > .preview > .thumbnails > .thumbnail-small {
+    flex: 0 0 56px !important;
+    width: 56px !important;
+    height: 56px !important;
+    transform: none !important;
+}
+#gallery .gallery-container > .preview > .thumbnails > .thumbnail-small.selected {
+    border: 3px solid #ff3b30 !important;
+    outline: 2px solid #ff3b30 !important;
+    outline-offset: 0px !important;
+    box-shadow: 0 0 10px rgba(255, 59, 48, 0.9) !important;
+    transform: scale(1.06) !important;
+    z-index: 2 !important;
+}
