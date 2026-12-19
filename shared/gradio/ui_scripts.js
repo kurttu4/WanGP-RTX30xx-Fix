@@ -619,3 +619,102 @@
         const path = e.composedPath?.() || (() => { let a=[],n=e.target; for(;n;n=n.parentNode||n.host) a.push(n); return a; })();
         if (path.some(hit)) e.stopImmediatePropagation();
     }, { capture: true, passive: true });
+
+    /* Gallery fullscreen prev/next navigation */
+    (() => {
+        if (window.__wangpGalleryFsNavInit) return;
+        window.__wangpGalleryFsNavInit = true;
+
+        function getPreview() {
+            return document.querySelector('#gallery .gallery-container > .preview');
+        }
+
+        function isGalleryFullscreen() {
+            const fs = document.fullscreenElement;
+            if (!fs || fs instanceof HTMLVideoElement) return false;
+            const gallery = document.querySelector('#gallery');
+            return !!gallery && (fs === gallery || gallery.contains(fs) || fs.contains(gallery));
+        }
+
+        function stepGalleryPreview(preview, delta) {
+            if (!preview) return;
+            const thumbs = [...preview.querySelectorAll('.thumbnails > .thumbnail-small')];
+            if (thumbs.length <= 1) return;
+            const idx = thumbs.findIndex(el => el.classList.contains('selected'));
+            const cur = idx >= 0 ? idx : 0;
+            const next = (cur + delta + thumbs.length) % thumbs.length;
+            const video = preview.querySelector('video[data-testid="detailed-video"]');
+            const wasPlaying = video ? !video.paused : false;
+            thumbs[next].click();
+            if (wasPlaying) {
+                setTimeout(() => {
+                    const nextVideo = preview.querySelector('video[data-testid="detailed-video"]');
+                    if (nextVideo && nextVideo.paused) nextVideo.play().catch(() => {});
+                }, 100);
+            }
+        }
+
+        function ensureNavButtons() {
+            const preview = getPreview();
+            if (!preview) return;
+            const thumbs = preview.querySelectorAll('.thumbnails > .thumbnail-small');
+            let prevBtn = preview.querySelector(':scope > .wangp-fs-prev');
+            let nextBtn = preview.querySelector(':scope > .wangp-fs-next');
+            if (!prevBtn) {
+                prevBtn = document.createElement('button');
+                prevBtn.type = 'button';
+                prevBtn.className = 'wangp-fs-nav wangp-fs-prev';
+                prevBtn.setAttribute('aria-label', 'Previous media');
+                prevBtn.title = 'Previous (←)';
+                prevBtn.innerHTML = '&#8249;';
+                prevBtn.addEventListener('click', (e) => {
+                    e.preventDefault();
+                    e.stopPropagation();
+                    stepGalleryPreview(preview, -1);
+                });
+                preview.appendChild(prevBtn);
+            }
+            if (!nextBtn) {
+                nextBtn = document.createElement('button');
+                nextBtn.type = 'button';
+                nextBtn.className = 'wangp-fs-nav wangp-fs-next';
+                nextBtn.setAttribute('aria-label', 'Next media');
+                nextBtn.title = 'Next (→)';
+                nextBtn.innerHTML = '&#8250;';
+                nextBtn.addEventListener('click', (e) => {
+                    e.preventDefault();
+                    e.stopPropagation();
+                    stepGalleryPreview(preview, 1);
+                });
+                preview.appendChild(nextBtn);
+            }
+            const hide = thumbs.length <= 1;
+            prevBtn.hidden = hide;
+            nextBtn.hidden = hide;
+        }
+
+        document.addEventListener('keydown', (e) => {
+            if (!isGalleryFullscreen()) return;
+            if (e.key !== 'ArrowLeft' && e.key !== 'ArrowRight') return;
+            const active = document.activeElement;
+            if (active && (active.tagName === 'INPUT' || active.tagName === 'TEXTAREA' || active.isContentEditable)) return;
+            e.preventDefault();
+            e.stopPropagation();
+            stepGalleryPreview(getPreview(), e.key === 'ArrowRight' ? 1 : -1);
+        }, true);
+
+        const navRoot = document.querySelector('gradio-app') || document.body;
+        if (navRoot) {
+            let navScheduled = false;
+            const navObs = new MutationObserver(() => {
+                if (navScheduled) return;
+                navScheduled = true;
+                requestAnimationFrame(() => {
+                    navScheduled = false;
+                    ensureNavButtons();
+                });
+            });
+            navObs.observe(navRoot, { childList: true, subtree: true });
+            ensureNavButtons();
+        }
+    })();
