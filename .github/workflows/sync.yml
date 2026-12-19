@@ -2,7 +2,7 @@ name: Auto Sync Fork
 
 on:
   schedule:
-    - cron: 0 0 * * * # Каждое воскресенье в 00:00 UTC (02:00 по Киеву)
+    - cron: '0 0 * * *' # Каждый день в 00:00 UTC (02:00 по Киеву)
   workflow_dispatch:
 
 permissions:
