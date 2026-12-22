@@ -17,7 +17,7 @@ jobs:
         with:
           fetch-depth: 0
 
-      - name: Merge upstream changes safely
+      - name: Sync upstream changes safely
         run: |
           set -euo pipefail
           git config user.name "github-actions[bot]"
@@ -26,35 +26,57 @@ jobs:
           git remote add upstream https://github.com/deepbeepmeep/WanGP.git
           git fetch upstream main
 
-          # Проверяем, есть ли вообще новые коммиты в upstream
-          if git merge-base --is-ancestor upstream/main HEAD; then
-            echo "Already up to date."
+          UPSTREAM_SHA=$(git rev-parse upstream/main)
+          SHORT_SHA=$(git rev-parse --short upstream/main)
+          MARKER=".upstream-sync-sha"
+
+          # Первый запуск: фиксируем текущий upstream/main (который уже влит вручную)
+          if [ ! -f "$MARKER" ]; then
+            echo "$UPSTREAM_SHA" > "$MARKER"
+            git add "$MARKER"
+            git commit -m "Initialize upstream sync marker ($SHORT_SHA)"
+            git push origin main
+            echo "Initialized sync marker at $SHORT_SHA."
             exit 0
           fi
 
-          # Обычный merge без -X theirs: твои правки остаются, обновления добавляются
-          if git merge upstream/main --no-edit --no-commit; then
-            # Сохраняем локальную папку .github (не перезаписываем свой sync.yml и не падаем по правам GITHUB_TOKEN)
-            git reset HEAD -- .github/
-            git checkout HEAD -- .github/
+          BASE=$(tr -d '[:space:]' < "$MARKER")
+          if [ "$BASE" = "$UPSTREAM_SHA" ]; then
+            echo "Already up to date ($SHORT_SHA)."
+            exit 0
+          fi
 
-            if git diff --cached --quiet; then
-              echo "No changes outside .github"
-              exit 0
-            fi
+          # Берём только новые изменения автора с момента последней синхронизации (без .github/)
+          git diff --binary "$BASE" "$UPSTREAM_SHA" -- . ':!.github/' > /tmp/upstream.patch
 
-            git commit -m "Auto-sync with upstream/main"
+          if [ ! -s /tmp/upstream.patch ]; then
+            echo "$UPSTREAM_SHA" > "$MARKER"
+            git add "$MARKER"
+            git commit -m "Auto-sync marker with upstream/main ($SHORT_SHA)"
             git push origin main
+            echo "No changes outside .github, marker updated."
+            exit 0
+          fi
+
+          # Пробуем аккуратно применить патч через 3-way merge
+          if git apply --3way /tmp/upstream.patch; then
+            echo "$UPSTREAM_SHA" > "$MARKER"
+            git add -A
+            git commit -m "Auto-sync with upstream/main ($SHORT_SHA)"
+            git push origin main
+            echo "Synced cleanly to $SHORT_SHA."
           else
-            git merge --abort
-            BASE=$(git merge-base HEAD upstream/main)
+            # Реальный конфликт на новых строках: готовим ветку upstream-sync для решения в браузере
+            git reset --hard HEAD
+            git clean -fd
             git checkout -B upstream-sync "$BASE"
-            git checkout upstream/main -- .
+            git checkout "$UPSTREAM_SHA" -- .
             git rm -rf --ignore-unmatch .github/
             git checkout main -- .github/
+            echo "$UPSTREAM_SHA" > "$MARKER"
             git add -A
-            git commit -m "Upstream changes for manual conflict resolution"
+            git commit -m "Upstream changes for manual conflict resolution ($SHORT_SHA)"
             git push origin upstream-sync --force
-            echo "::error::Merge conflict detected! Open a PR: main <- upstream-sync to resolve in browser."
+            echo "::error::Merge conflict detected! Open PR: https://github.com/${GITHUB_REPOSITORY}/compare/main...upstream-sync"
             exit 1
           fi
