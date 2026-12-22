@@ -22,7 +22,7 @@
     gap: calc(4px * var(--progress-scale));
     align-items: center;
     box-sizing: border-box;
-    height: calc(88px * var(--progress-scale));
+    height: calc(100px * var(--progress-scale));
     padding: calc(8px * var(--progress-scale)) calc(12px * var(--progress-scale));
     overflow: hidden;
     border: var(--block-border-width) solid var(--block-border-color);
@@ -41,7 +41,7 @@
 .wangp-progress .progress-caption { grid-column: 2; display: flex; justify-content: center; min-width: 0; }
 .wangp-progress .progress-timing { grid-column: 3; overflow: hidden; text-overflow: ellipsis; text-align: right; font-size: var(--text-sm); font-variant-numeric: tabular-nums; }
 .wangp-progress .progress-title { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
-.wangp-progress .progress-model { grid-column: 1; width: max-content; min-width: 0; height: 1.3em; overflow: hidden; white-space: normal; font-size: .9em; font-weight: 700; }
+.wangp-progress .progress-model { grid-column: 1; width: max-content; min-width: 0; height: 2em; overflow: hidden; white-space: normal; font-size: .9em; font-weight: 700; }
 /* Hide whole words beyond the first line; only an oversized word needs ellipsis. */
 .wangp-progress .progress-model > span { display: inline-block; max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; vertical-align: top; }
 /* Equal side tracks center short captions; label widths constrain longer ones. */
@@ -132,7 +132,48 @@
 .wangp-progress.token-progress .progress-heading:has(.progress-timing) { grid-template-columns: minmax(0, 1fr) auto; gap: 8px; }
 .wangp-progress.token-progress .progress-caption { grid-column: 1; }
 .wangp-progress.token-progress .progress-timing { grid-column: 2; }
-.wangp-progress.has-model.finished .progress-heading { grid-area: 1 / 1 / 3 / -1; align-self: stretch; grid-template-columns: minmax(0, 1fr); grid-template-rows: minmax(0, 1fr) calc(24px * var(--progress-scale)); row-gap: calc(4px * var(--progress-scale)); }
-.wangp-progress.has-model.finished .progress-model { grid-area: 1 / 1; max-width: 100%; }
-.wangp-progress.has-model.finished .progress-caption { grid-area: 2 / 1; justify-content: flex-start; }
+.wangp-progress.has-model.finished .progress-heading {
+    grid-area: 1 / 1 / -1 / -1;
+    display: flex;
+    flex-direction: column;
+    align-items: flex-start;
+    justify-content: center;
+    gap: 4px;
+    white-space: normal;
+}
+.wangp-progress.has-model.finished .progress-model {
+    grid-area: unset;
+    width: 100%;
+    max-width: 100%;
+    height: auto;
+    white-space: normal;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    line-height: 1.25;
+}
+.wangp-progress.has-model.finished .progress-caption {
+    grid-area: unset;
+    width: 100%;
+    justify-content: flex-start;
+    line-height: 1.25;
+}
+.wangp-progress.has-model.status-only .progress-heading {
+    display: flex;
+    flex-direction: column;
+    align-items: flex-start;
+    justify-content: center;
+    gap: 4px;
+    white-space: normal;
+}
+.wangp-progress.has-model.status-only .progress-model {
+    width: 100%;
+    max-width: 100%;
+    height: auto;
+    white-space: normal;
+}
+.wangp-progress.has-model.status-only .progress-caption {
+    grid-column: auto;
+    width: 100%;
+    justify-content: flex-start;
+}
 @media (prefers-reduced-motion: reduce) { .wangp-progress .indeterminate .progress-fill { animation: none; transform: translateX(90%); } }

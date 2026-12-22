@@ -972,3 +972,131 @@ div.wangp-postprocessing-slot:not(.postprocess *) { border: 1px solid var(--bord
 .wangp-postprocessing-parameters, .wangp-postprocessing-parameters > .form { flex-wrap: wrap !important; }
 .wangp-postprocessing-parameters > .form { flex: 1 1 100% !important; }
 .wangp-postprocessing-parameters .wangp-postprocessing-parameter { flex: 1 1 calc(50% - var(--layout-gap)) !important; min-width: calc(50% - var(--layout-gap)) !important; }
+
+/* Multi-row thumbnail strip in the main output gallery (max 10 per row, larger icons) */
+#gallery:has(.preview),
+#gallery .gallery-container:has(> .preview) {
+    height: auto !important;
+    min-height: 450px;
+}
+#gallery .gallery-container:has(> .preview) > .grid-wrap {
+    display: none !important;
+}
+#gallery .gallery-container > .preview {
+    position: relative !important;
+    height: auto !important;
+    min-height: 450px;
+}
+#gallery .gallery-container > .preview > .media-button {
+    height: 390px !important;
+    flex: 0 0 auto;
+}
+#gallery .gallery-container > .preview > .thumbnails {
+    position: static !important;
+    display: flex !important;
+    flex-wrap: wrap !important;
+    justify-content: center !important;
+    align-content: flex-start !important;
+    gap: 8px !important;
+    width: 100% !important;
+    max-width: calc(10 * 56px + 9 * 8px + 16px) !important;
+    margin-inline: auto !important;
+    box-sizing: border-box !important;
+    height: auto !important;
+    max-height: 220px !important;
+    overflow-x: visible !important;
+    overflow-y: auto !important;
+    padding: 10px 8px !important;
+}
+#gallery .gallery-container > .preview > .thumbnails > .thumbnail-small {
+    flex: 0 0 56px !important;
+    width: 56px !important;
+    height: 56px !important;
+    transform: none !important;
+}
+#gallery .gallery-container > .preview > .thumbnails > .thumbnail-small.selected {
+    border: 3px solid #ff3b30 !important;
+    outline: 2px solid #ff3b30 !important;
+    outline-offset: 0px !important;
+    box-shadow: 0 0 10px rgba(255, 59, 48, 0.9) !important;
+    transform: scale(1.06) !important;
+    z-index: 2 !important;
+}
+:is(#gallery:fullscreen, :fullscreen #gallery) {
+    height: 100vh !important;
+    max-height: 100vh !important;
+    width: 100vw !important;
+    background: #000 !important;
+    display: flex !important;
+    flex-direction: column !important;
+}
+:is(#gallery:fullscreen, :fullscreen #gallery) .gallery-container,
+:is(#gallery:fullscreen, :fullscreen #gallery) .gallery-container > .preview,
+#gallery .gallery-container:fullscreen,
+#gallery .gallery-container:fullscreen > .preview,
+#gallery .gallery-container > .preview:fullscreen {
+    height: 100vh !important;
+    max-height: 100vh !important;
+    min-height: 100vh !important;
+    width: 100vw !important;
+    flex: 1 1 0 !important;
+    background: #000 !important;
+    display: flex !important;
+    flex-direction: column !important;
+}
+:is(#gallery:fullscreen, :fullscreen #gallery) .gallery-container > .preview > .media-button,
+#gallery .gallery-container:fullscreen > .preview > .media-button,
+#gallery .gallery-container > .preview:fullscreen > .media-button {
+    height: auto !important;
+    flex: 1 1 0 !important;
+    min-height: 0 !important;
+    width: 100% !important;
+}
+:is(#gallery:fullscreen, :fullscreen #gallery) .gallery-container > .preview > .media-button video,
+:is(#gallery:fullscreen, :fullscreen #gallery) .gallery-container > .preview > .media-button img,
+#gallery .gallery-container:fullscreen > .preview > .media-button video,
+#gallery .gallery-container:fullscreen > .preview > .media-button img,
+#gallery .gallery-container > .preview:fullscreen > .media-button video,
+#gallery .gallery-container > .preview:fullscreen > .media-button img {
+    width: 100% !important;
+    height: 100% !important;
+    max-height: 100% !important;
+    object-fit: contain !important;
+}
+:is(#gallery:fullscreen, :fullscreen #gallery) .gallery-container > .preview > .thumbnails,
+#gallery .gallery-container:fullscreen > .preview > .thumbnails,
+#gallery .gallery-container > .preview:fullscreen > .thumbnails {
+    max-height: 140px !important;
+    flex: 0 0 auto !important;
+}
+#gallery .wangp-fs-nav {
+    display: none;
+    position: absolute;
+    top: 44%;
+    transform: translateY(-50%);
+    z-index: 50;
+    width: 48px;
+    height: 48px;
+    border-radius: 50%;
+    border: 1px solid rgba(255, 255, 255, 0.35);
+    background: rgba(0, 0, 0, 0.55);
+    color: #fff;
+    font-size: 32px;
+    line-height: 1;
+    align-items: center;
+    justify-content: center;
+    cursor: pointer;
+    user-select: none;
+    transition: background 0.15s ease, transform 0.15s ease, border-color 0.15s ease;
+    padding: 0 0 3px 0;
+}
+#gallery .wangp-fs-nav:hover {
+    background: rgba(0, 0, 0, 0.85);
+    border-color: rgba(255, 255, 255, 0.85);
+    transform: translateY(-50%) scale(1.08);
+}
+#gallery .wangp-fs-prev { left: 16px; }
+#gallery .wangp-fs-next { right: 16px; }
+:is(#gallery:fullscreen, :fullscreen #gallery, #gallery .gallery-container:fullscreen, #gallery .gallery-container > .preview:fullscreen) .wangp-fs-nav:not([hidden]) {
+    display: flex !important;
+}

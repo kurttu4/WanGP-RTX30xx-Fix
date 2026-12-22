@@ -216,7 +216,7 @@ def _lazy_compiler_disable(compiler):
         if _dynamo_loaded():
             return call_original(fn, recursive, reason)
         if fn is None:
-            return lambda fn: disable(fn, recursive, reason=reason)
+            return lambda fn: disable(fn, recursive)
 
         @functools.wraps(fn)
         def wrapper(*args, **kwargs):

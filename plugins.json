@@ -213,14 +213,14 @@
   {
     "name": "Prompt Manager",
     "author": "David Brum",
-    "version": "1.4.2",
+    "version": "1.4.3",
     "description": "Browse generated images and videos with search, sort, and grid size controls. Copy metadata, generate in-plugin, manage a saved library with export/import, and bulk actions on multi-select.",
     "type": [
       "app"
     ],
     "date": "2026-07-03",
     "wan2gp_version": "",
-    "url": "https://github.com/davidbrum25/wan2gp-prompt-manager"
+    "url": "https://github.com/kurttu4/wan2gp-prompt-manager"
   },
   {
     "name": "Pulsebar",

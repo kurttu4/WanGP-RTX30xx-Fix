@@ -14,6 +14,7 @@ _welcome_message = f" WanGP v{WanGP_version} - Copyright (c) 2024-2026 DeepBeepM
 tqdm.write(f"\033[1m\033[93m{_welcome_message:*^100}\033[0m")
 
 os.environ["GRADIO_LANG"] = "en"
+os.environ["XFORMERS_IGNORE_FLASH_VERSION_CHECK"] = "1"
 # Keep Triton's existing fusion default explicit; per-kernel flags and user overrides still apply.
 os.environ.setdefault("TRITON_DEFAULT_FP_FUSION", "1")
 # ROCm: without it, SDPA silently falls back to the math kernel on GPUs where AOTriton is still marked experimental
@@ -89,6 +90,7 @@ import importlib
 from models import model_metadata
 from shared import notifications
 from shared.utils import notification_sound
+from shared.utils.user_mods import CONTINUE_NO_JOIN, set_continue_no_join, SONG_POS, SONG_AUTO, set_song_pos, set_song_auto, song_pos_add, song_pos_add_frames, song_pos_done
 from shared.utils.setting_names import settings_error
 from shared.utils import generation_overrides
 from shared.utils.loras_mutipliers import preparse_loras_multipliers, parse_loras_multipliers
@@ -228,9 +230,9 @@ max_frames_in_memory = 3000  # the most video frames held in memory at once: a w
 max_audio_guide_frames = 3000  # the most frames of an audio guide handed whole to a model at each window
 prompt_enhancer_image_caption_model, prompt_enhancer_image_caption_processor, prompt_enhancer_llm_model, prompt_enhancer_llm_tokenizer = None, None, None, None
 image_names_list = ["image_start", "image_end", "image_refs"]
-CUSTOM_SETTINGS_MAX = 5
+CUSTOM_SETTINGS_MAX = 8
 CUSTOM_SETTINGS_PER_ROW = 2
-CUSTOM_SETTING_DROPDOWN_MAX = 5
+CUSTOM_SETTING_DROPDOWN_MAX = 8
 CUSTOM_SETTING_TYPES = {"int", "float", "text", "dropdown"}
 PHASE_2_TILING_VIDEO_PROMPT_FLAG = "~"
 PHASE_2_TILING_GUIDANCE_VALUE = "2~"
@@ -342,16 +344,25 @@ def park_models(model_def):
     return keeps_models_loaded(model_def) and (model_def.get("no_model_swap", False) or offloadobj.preloaded_bytes() > 0) and offloadobj.park()
 
 def release_model():
-    global wan_model, offloadobj, reload_needed
+    global wan_model, offloadobj, reload_needed, enhancer_offloadobj
+    global prompt_enhancer_image_caption_model, prompt_enhancer_llm_model, vae_upsampler_session, skip_steps_cache
     released = transformer_type if wan_model is not None or offloadobj is not None else None
     if kept_loras is not None: unload_task_loras(kept_loras["models"])
     if GC_FREEZE_LOADED_MODELS:
         gc.unfreeze()  # the model's objects are collected again: what the release leaves as cyclic garbage goes with the collection below
     wan_model = None
+    prompt_enhancer_image_caption_model = None
+    prompt_enhancer_llm_model = None
+    vae_upsampler_session = None
+    skip_steps_cache = None
     clear_gen_cache()
     if "_cache" in offload.shared_state:
         del offload.shared_state["_cache"]
     if offloadobj is not None:
+        try:
+            offloadobj.unload_all()
+        except Exception:
+            pass
         offloadobj.release()
         offloadobj = None
     offload.flush_torch_caches()
@@ -6755,6 +6766,36 @@ def any_audio_track(model_type):
         return False
     return ( model_def.get("returns_audio", False) or model_def.get("any_audio_prompt", False) )
 
+def trim_song_head(path, start_frames, fps, save_dir):
+    """Copy of an audio file without its first `start_frames` frames (at `fps`): the song as it stands where the new frames begin."""
+    import subprocess, imageio_ffmpeg
+    out_path = get_available_filename(save_dir, path, suffix="_songpos", force_extension=".wav")
+    cmd = [imageio_ffmpeg.get_ffmpeg_exe(), "-y", "-v", "error", "-ss", f"{start_frames / fps:.6f}", "-i", path, "-c:a", "pcm_s16le", out_path]
+    try:
+        subprocess.run(cmd, check=True)
+    except Exception as e:
+        print(f"Unable to cut the start of the song, using it whole: {e}")
+        return path
+    return out_path
+
+def make_tail_clip(video_path, keep_frames, fps, save_dir):
+    """Last `keep_frames` frames (and their audio) of a video as a small lossless clip: only these frames are read when continuing a video."""
+    import subprocess, imageio_ffmpeg
+    source_fps, _, _, source_frames = get_video_info(video_path)
+    keep_source_frames = int(math.ceil(keep_frames * source_fps / fps)) if fps and source_fps else keep_frames
+    if keep_source_frames <= 0 or source_frames <= keep_source_frames:
+        return video_path, False
+    out_path = get_available_filename(save_dir, video_path, suffix="_tail", force_extension=".mkv")
+    start_seconds = (source_frames - keep_source_frames) / source_fps
+    cmd = [imageio_ffmpeg.get_ffmpeg_exe(), "-y", "-v", "error", "-i", video_path, "-ss", f"{start_seconds:.6f}",
+           "-c:v", "libx264", "-crf", "0", "-preset", "veryfast", "-pix_fmt", "yuv420p", "-c:a", "pcm_s16le", out_path]
+    try:
+        subprocess.run(cmd, check=True)
+    except Exception as e:
+        print(f"Unable to cut the end of the source video, using the whole video: {e}")
+        return video_path, False
+    return out_path, True
+
 def get_available_filename(target_path, video_source, suffix = "", force_extension = None):
     name, extension =  os.path.splitext(os.path.basename(strip_virtual_media_suffix(video_source)))
     if force_extension != None:
@@ -6904,8 +6945,8 @@ def edit_media(
 
     if gen.get("abort", False): return 
     abort = False
-		
-		
+        
+        
     postprocess_audio = audio_processor_api.normalize_method(postprocess_audio or "")
     replace_voice_method = audio_processor_api.normalize_method(replace_voice_method or "")
     source_is_image = has_image_file_extension(video_source)
@@ -8326,6 +8367,16 @@ def generate_media(
     if "L" in image_prompt_type:
         video_source = prompt_enhancer_images.resolve_continue_video(video_source, image_prompt_type, get_processed_queue(gen)[VIDEO.id][0], save_path)
     fps = 1 if is_image else get_computed_fps(force_fps, base_model_type , video_guide, video_source )
+    skip_source_join = bool(CONTINUE_NO_JOIN[0] and any_letters(image_prompt_type, "VL") and video_source is not None and not is_image) # Continue without joining: the source video and its audio only guide the generation, they are not saved again with the new frames
+    song_pos_active = bool(skip_source_join or video_source is None) # the song position works without joining and without a source video (text / image start), not when the source is joined
+    song_pos_frames = max(0, int(SONG_POS[0] or 0)) if song_pos_active else 0 # where the song stands at the end of the source (frames): without joining the source is only a tail, so the song is shifted by this
+    song_saved_frames = 0
+    if skip_source_join: # read only the last frames of the source: cut them (with their audio) into a small temporary clip
+        tail_frames = int(keep_frames_video_source) if is_integer(keep_frames_video_source) and int(keep_frames_video_source) > 0 else int(sliding_window_overlap or 0) + 4
+        video_source, tail_created = make_tail_clip(video_source, max(tail_frames, 5), fps, save_path)
+        if tail_created: temp_filenames_list.append(video_source)
+    # A virtual control video keeps its own length, in frames at the output rate, whatever lengths the model renders: the render pads it up to the next one, and the output is trimmed back.
+    # Asked for more than that rounding, it is a shorter control video like any other: temporal outpainting
     guide_own_frames = virtual_own_frames(video_guide, fps) if image_mode == 0 and "-" not in video_prompt_type else None
     video_length, guide_own_frames, window_output_policy = fit_window_video_length(model_def, video_length, guide_own_frames)
     current_video_length = video_length
@@ -8812,7 +8863,7 @@ def generate_media(
                     pre_video_guide =  prefix_video = image_start_tensor.unsqueeze(1)
                 else:
                     prefix_video_is_hdr = "&" in video_prompt_type and _video_input_is_hdr(video_source)
-                    if continued_source and loaded_source_plan is None:  # the frames the model reads, at the place a whole read gives them; the others stay in the file
+                    if continued_source and loaded_source_plan is None and not skip_source_join:  # the frames the model reads, at the place a whole read gives them; the others stay in the file
                         read_source_frames = lambda start, count, fit_canvas=sample_fit_canvas: preprocess_video(width=width, height=height, video_in=video_source, max_frames=count, start_frame=start, fit_canvas=fit_canvas, fit_crop=fit_crop, target_fps=fps, block_size=block_size)
                         prefix_video, source_video_frames_count = video_continuation.read_source_tail(read_source_frames, video_continuation.source_frames_count(video_source, keep_frames_video_source, fps), max(reuse_frames, 1) + 5)
                         source_stays_in_file = source_video_frames_count > 1
@@ -8875,7 +8926,7 @@ def generate_media(
             if full_audio_guide_waveform is not None:
                 input_waveform, input_waveform_sample_rate = full_audio_guide_waveform, full_audio_guide_sample_rate
             elif audio_guide is not None and model_def.get("audio_guide_window_slicing", False):
-                audio_start_frame = aligned_window_start_frame
+                audio_start_frame = aligned_window_start_frame + (max(0, song_pos_frames - source_video_frames_count) if song_pos_frames > 0 else 0) # without joining: the tail starts (song position - tail frames) into the song
                 # if reset_control_aligment:
                 #     audio_start_frame += source_video_overlap_frames_count
                 input_waveform, input_waveform_sample_rate = slice_audio_window(audio_guide, audio_start_frame, current_video_length, fps, save_path, suffix=f"_win{window_no}", pad_tail= video_length_limited_by_audio) 
@@ -9547,7 +9598,10 @@ def generate_media(
                             prefix_video = convert_video_tensor_to_uint8_chunked(prefix_video)
                         elif prefix_video.dtype == torch.uint8:
                             prefix_video = prefix_video.float().div_(127.5).sub_(1.0)
-                    if prefix_video.shape[1] > 1 and not source_stays_in_file:
+                    if skip_source_join:
+                        # the source frames only served as guide: keep just the newly generated frames (they start right after the overlap)
+                        sample = sample[: , source_video_overlap_frames_count:]
+                    elif prefix_video.shape[1] > 1 and not source_stays_in_file:
                         if prefix_video.shape[-2:] != sample.shape[-2:]: # a VAE upsampler enlarged the generated frames
                             prefix_video = resize_lanczos_spatial(prefix_video, None, size=sample.shape[-2:])
                         # remove sliding window overlapped frames at the beginning of the generation
@@ -9575,12 +9629,12 @@ def generate_media(
                 if drop_generated_audio: generated_audio = None
                 if generated_audio is not None:
                     # The generated track starts at the source boundary, including any repaired source tail.
-                    source_audio_frames = source_video_frames_count if video_source is not None else 0
+                    source_audio_frames = source_video_frames_count if video_source is not None and not skip_source_join else 0 # when the source is not joined its frames are not in the output timeline
                     committed_audio_samples = int(round(max(0, retained_video_frames - source_audio_frames) * output_audio_sampling_rate / fps))
                     committed_audio_samples += round(source_audio_repair_seconds * output_audio_sampling_rate)
                     if full_generated_audio is None:
                         # a kept soundtrack file is aligned with the start of the Source Video unless control alignment is reset: skip the source part
-                        prefix_start_samples = 0 if reset_control_aligment or output_new_audio_data is not None else int(round(source_audio_frames * output_audio_sampling_rate / fps))
+                        prefix_start_samples = 0 if reset_control_aligment or output_new_audio_data is not None else int(round((source_audio_frames + song_pos_frames) * output_audio_sampling_rate / fps))
                         full_generated_audio = append_sliding_window_audio(output_new_audio_data, output_new_audio_filepath, generated_audio, output_audio_sampling_rate, committed_audio_samples,
                                                                            prefix_start_samples=prefix_start_samples, keep_existing=keep_input_audio and output_new_audio_data is None,
                                                                            trim_ranges=shift_audio_trim_ranges(external_audio_trim_ranges, source_audio_frames), video_fps=fps,
@@ -9772,6 +9826,7 @@ def generate_media(
                             save_path_tmp = encoded_path
                     output_new_audio_temp_filepath = written_audio_path = None  # written_audio_path: the audio written below at output_audio_sampling_rate
                     new_audio_tracks_are_pretrimmed = False
+                    song_saved_frames = int(output_frame_count) if song_pos_active and output_frame_count is not None else 0
                     saved_audio_tail_seconds = 0.0
                     new_audio_added_from_audio_start = reset_control_aligment or (full_generated_audio is not None and len(control_audio_tracks) == 0) # if not beginning of audio will be skipped
                     source_audio_duration = 0 if video_source is None else source_video_frames_count / fps - source_audio_repair_seconds
@@ -9817,7 +9872,7 @@ def generate_media(
                         output_new_audio_filepath = output_new_audio_temp_filepath = get_available_filename(save_path, f"tmp{time_flag}.wav" )
                         audio_data_to_write = output_new_audio_data if full_generated_audio is not None or len(new_audio_trim_ranges) == 0 else trim_audio_ranges(output_new_audio_data, new_audio_trim_ranges, fps, output_audio_sampling_rate)
                         new_audio_tracks_are_pretrimmed = full_generated_audio is not None or audio_data_to_write is not output_new_audio_data
-                        if full_generated_audio is not None and audio_tail is not None and len(audio_tail):
+                        if full_generated_audio is not None and audio_tail is not None and len(audio_tail) and not skip_source_join:
                             audio_data_to_write, saved_audio_tail_seconds = np.concatenate([audio_data_to_write, audio_tail]), len(audio_tail) / output_audio_sampling_rate
                         write_wav_file(output_new_audio_filepath, audio_data_to_write, output_audio_sampling_rate)
                         written_audio_path = output_new_audio_filepath
@@ -9825,6 +9880,9 @@ def generate_media(
                         new_audio_tracks = [output_new_audio_filepath]
                     else:
                         new_audio_tracks = control_audio_tracks
+                    song_trim_temp = []
+                    if song_pos_frames > 0 and output_new_audio_filepath is not None and output_new_audio_temp_filepath is None and audio_source is None and generated_audio is None and len(new_audio_tracks) > 0 and new_audio_tracks[0] == output_new_audio_filepath: # the song file as it is: start it at the song position
+                        new_audio_tracks = song_trim_temp = [trim_song_head(output_new_audio_filepath, song_pos_frames, fps, save_path)]
                     trimmed_mux_audio_tracks = []
                     if len(new_audio_trim_ranges) > 0 and len(new_audio_tracks) > 0 and not (any_soundtrack_processor or audio_source is not None or new_audio_tracks_are_pretrimmed):
                         new_audio_tracks = trimmed_mux_audio_tracks = [ trim_audio_file_ranges(path, new_audio_trim_ranges, fps, get_available_filename(save_path, path, suffix=f"_trim{i}", force_extension=".wav")) for i, path in enumerate(new_audio_tracks) ]
@@ -9836,10 +9894,11 @@ def generate_media(
                         saved_audio_tail_seconds = model_def["audio_tail_ms"] / 1000
                     mux_audio_sampling_rate = resolve_mux_audio_sampling_rate(output_audio_sampling_rate, source_audio_metadata, [path for path in new_audio_tracks if path != written_audio_path])
 
-                    mux_output = partial(combine_and_concatenate_video_with_audio_tracks, video_path, source_audio_tracks=list(source_audio_tracks), new_audio_tracks=list(new_audio_tracks), source_audio_duration=source_audio_duration,
+                    mux_output = partial(combine_and_concatenate_video_with_audio_tracks, video_path, source_audio_tracks=[] if skip_source_join else list(source_audio_tracks), new_audio_tracks=list(new_audio_tracks), source_audio_duration=0 if skip_source_join else source_audio_duration, # without joining the audio of the source is not put before the new audio
                                          audio_sampling_rate=mux_audio_sampling_rate, new_audio_from_start=new_audio_added_from_audio_start, source_audio_metadata=source_audio_metadata, audio_codec_key=server_config.get("audio_output_codec", "aac_128"),
                                          pad_audio_to_video=audio_window_alignment and full_generated_audio is not None, verbose=verbose_level >= 2, audio_tail_seconds=saved_audio_tail_seconds)
-                    temp_audio_files = [output_new_audio_temp_filepath] if output_new_audio_temp_filepath is not None else []
+                    temp_audio_files = ([output_new_audio_temp_filepath] if output_new_audio_temp_filepath is not None else []) + [path for path in song_trim_temp if path != output_new_audio_filepath] # the cut copy of the song goes with them
+                    if skip_source_join and len(new_audio_tracks) == 0: mux_output = lambda tmp_path, video_path=video_path: shutil.copyfile(tmp_path, video_path) # the source audio is not saved and there is no new audio: the video as it is
                     write_output = partial(mux_video_output, None if not background_save else encode_output, save_path_tmp, continued_video is not None, mux_output, temp_audio_files, trimmed_mux_audio_tracks + replace_voice_temp_audio_tracks)
                     if not background_save:
                         set_progress_status(saving_status)
@@ -9911,7 +9970,7 @@ def generate_media(
                         store_api_output_artifact(gen, client_id, video_path, media_type, artifact_video, artifact_audio, output_audio_sampling_rate, output_fps if not audio_only else None, hdr=bool(sample_is_hdr), flashvsr_continue_cache=flashvsr_continue_cache if return_flashvsr_continue_cache else None, side_files=output_side_files if api_return_side_files else None)
                     # Play notification sound for single video
                     try:
-                        if server_config.get("notification_sound_enabled", 0):
+                        if False: # no sound after every video: the signal at the end of the queue is enough (both together doubled it)
                             volume = server_config.get("notification_sound_volume", 50)
                             notification_sound.notify_video_completion(
                                 video_path=video_path,
@@ -9943,6 +10002,9 @@ def generate_media(
     if keeps_models_loaded(model_def) and (gen.get("abort", False) or queued_model_type_after(gen, task) != model_type):
         offloadobj.unload_all()  # kept loaded only for the next queued task of the same model
  
+    if song_pos_active and song_saved_frames > 0 and not gen.get("abort", False):
+        song_pos_done(song_saved_frames) # remember the frames just saved; with Auto-add the song position follows them
+
     def remove_generation_files(audio_tracks=control_audio_tracks + source_audio_tracks, temp_filenames_list=temp_filenames_list):
         cleanup_temp_audio_files(audio_tracks)
         remove_temp_filenames(temp_filenames_list)
@@ -10243,12 +10305,6 @@ def _process_tasks(state):
         status = f"Queue processing was interrupted. Total Generation Time: {format_time(end_time-start_time)}"
     else:
         status = f"Total Generation Time: {format_time(end_time-start_time)}"
-        try:
-            if server_config.get("notification_sound_enabled", 1):
-                volume = server_config.get("notification_sound_volume", 50)
-                notification_sound.notify_video_completion(volume=volume)
-        except Exception as e:
-            print(f"Error playing notification sound: {e}")
     notifications.finish_queue(server_config, gen, notification_run, end_time - start_time)
     set_generation_state(gen, status=status, status_display=False)
     release_gen()
@@ -12118,16 +12174,25 @@ def save_inputs(
             custom_setting_3,
             custom_setting_4,
             custom_setting_5,
+            custom_setting_6,
+            custom_setting_7,
+            custom_setting_8,
             custom_setting_slider_1,
             custom_setting_slider_2,
             custom_setting_slider_3,
             custom_setting_slider_4,
             custom_setting_slider_5,
+            custom_setting_slider_6,
+            custom_setting_slider_7,
+            custom_setting_slider_8,
             custom_setting_dropdown_1,
             custom_setting_dropdown_2,
             custom_setting_dropdown_3,
             custom_setting_dropdown_4,
             custom_setting_dropdown_5,
+            custom_setting_dropdown_6,
+            custom_setting_dropdown_7,
+            custom_setting_dropdown_8,
             top_p,
             top_k,
             self_refiner_setting,
@@ -12524,7 +12589,7 @@ def refresh_image_prompt_type_radio(state, image_prompt_type, image_prompt_type_
     model_def = get_model_def(get_state_model_type(state))
     end_visible = end_frames_option_visible(model_def, image_prompt_type)
     input_strength_visible = input_video_strength_visible(model_def, image_prompt_type, video_prompt_type)
-    return image_prompt_type, gr.update(visible = "S" in image_prompt_type ), gr.update(visible = end_visible and ("E" in image_prompt_type) ), gr.update(visible = "V" in image_prompt_type) , gr.update(visible = input_strength_visible), gr.update(visible = any_video_source), gr.update(visible = end_visible)
+    return image_prompt_type, gr.update(visible = "S" in image_prompt_type ), gr.update(visible = end_visible and ("E" in image_prompt_type) ), gr.update(visible = "V" in image_prompt_type) , gr.update(visible = input_strength_visible), gr.update(visible = any_video_source), gr.update(visible = end_visible), gr.update(visible = any_video_source)
 
 def refresh_image_prompt_type_endcheckbox(state, image_prompt_type, image_prompt_type_radio, end_checkbox, video_prompt_type):
     image_prompt_type = del_in_sequence(image_prompt_type, "E")
@@ -12792,6 +12857,22 @@ PROMPT_WIZARD_ELEM_ID = "wangp-prompt-wizard"
 RESOLUTION_ELEM_ID = "wangp-resolution"
 PROMPT_TOOLS_ATTACH_JS = "() => window.wangpRefreshFormTools()"
 
+PROMPT_COPY_JS = "async (text) => { try { await navigator.clipboard.writeText(text); } catch (e) { const ta = document.createElement('textarea'); ta.value = text; ta.style.position = 'fixed'; ta.style.opacity = '0'; document.body.appendChild(ta); ta.focus(); ta.select(); try { document.execCommand('copy'); } finally { document.body.removeChild(ta); } } }"
+
+def prompt_clipboard_buttons():
+    with gr.Row(elem_classes=["wangp-prompt-clipboard-row"]):
+        clear_btn = gr.Button("Clear", size="sm", scale=0, min_width=70)
+        select_btn = gr.Button("Select", size="sm", scale=0, min_width=70)
+        copy_btn = gr.Button("Copy", size="sm", scale=0, min_width=70)
+    return clear_btn, select_btn, copy_btn
+
+def bind_prompt_clipboard_buttons(clear_btn, select_btn, copy_btn, textbox, elem_id):
+    select_js = "() => { const el = document.querySelector('#" + elem_id + " textarea'); if (el) { el.focus(); el.select(); } }"
+    clear_btn.click(fn=None, inputs=None, outputs=[textbox], js="() => ''", show_progress="hidden")
+    select_btn.click(fn=None, inputs=None, outputs=None, js=select_js, show_progress="hidden")
+    copy_btn.click(fn=None, inputs=[textbox], outputs=None, js=PROMPT_COPY_JS, show_progress="hidden")
+
+    
 def get_prompt_helper_popup_id(model_type, prompt_id):
     safe_model = re.sub(r"[^A-Za-z0-9_-]", "-", str(model_type or "model")).strip("-").lower()
     safe_prompt = re.sub(r"[^A-Za-z0-9_-]", "-", str(prompt_id or "prompt")).strip("-").lower()
@@ -13393,7 +13474,7 @@ def generate_media_tab(update_form = False, state_dict = None, ui_defaults = Non
                 with gr.Group(visible= len(image_prompt_types_allowed)>1 and image_mode_value == 0) as image_prompt_type_group:
                     with gr.Row(elem_classes=["wangp-input-mode-row"]):
                         image_prompt_type_radio_allowed_values= filter_letters(image_prompt_types_allowed, "SVL")
-                        image_prompt_type_radio_value = filter_letters(image_prompt_type_value, image_prompt_type_radio_allowed_values,  image_prompt_type_choices[0][1] if len(image_prompt_type_choices) > 0 else "")
+                        image_prompt_type_radio_value = filter_letters(image_prompt_type_value, image_prompt_type_radio_allowed_values,  image_prompt_type_choices[0][1] if len(image_prompt_type_choices) > 0 else "")[-1:] # the radio takes a single letter: with settings such as "SL" keep the last mode (L over V over S)
                         if len(image_prompt_type_choices) > 0:
                             image_prompt_type_radio = gr.Radio(image_prompt_type_choices, value=image_prompt_type_radio_value, label="Video Input Mode", show_label=False, visible=len(image_prompt_types_allowed)>1, min_width=0, elem_classes=["wangp-input-modes"])
                         else:
@@ -13415,6 +13496,9 @@ def generate_media_tab(update_form = False, state_dict = None, ui_defaults = Non
                     model_mode_value = ui_defaults["model_mode"] = get_default_value(model_mode_choices["choices"], ui_get("model_mode", None), model_mode_choices["default"] )
                     model_mode = gr.Dropdown(choices=model_mode_choices["choices"], value=model_mode_value, label=model_mode_choices["label"],  visible=image_mode_value in model_modes_visibility)                        
                 keep_frames_video_source = gr.Text(value=ui_get("keep_frames_video_source") , visible= len(filter_letters(image_prompt_type_value, "VL"))>0 , scale = 2, label= "Truncate Video beyond this number of resampled Frames (empty=Keep All, negative truncates from End)" ) 
+
+                continue_no_join_checkbox = gr.Checkbox(value=lambda: CONTINUE_NO_JOIN[0], label="Continue without joining: save only the newly generated frames (the source video and its audio are used only as a guide)", visible=len(filter_letters(image_prompt_type_value, "VL"))>0)
+                if not update_form: continue_no_join_checkbox.change(fn=set_continue_no_join, inputs=[continue_no_join_checkbox], outputs=None)
 
             any_control_video = any_control_image = False
             if image_mode_value ==2:
@@ -13766,6 +13850,20 @@ def generate_media_tab(update_form = False, state_dict = None, ui_defaults = Non
                     microphone_picker_button, microphone_picker_choice = microphone_picker.render(audio_guide, model_def.get("microphone_guide", False) and audio_inputs_visible["audio_guide"], update_form)
                 audio_guide2 = gr.Audio(value= ui_defaults.get("audio_guide2", None), type="filepath", label=model_def.get("audio_guide2_label","Voice to follow #2"), show_download_button= True, visible=audio_inputs_visible["audio_guide2"])
                 audio_guide3 = gr.Audio(value= ui_defaults.get("audio_guide3", None), type="filepath", label=model_def.get("audio_guide3_label","Voice to follow #3"), show_download_button= True, visible=audio_inputs_visible["audio_guide3"])
+            with gr.Row(equal_height=True):
+                gr.HTML("""<style>
+                #song-pos-css { display: none !important; }
+                #song-pos-inline { display: flex !important; align-items: center !important; height: 100% !important; }
+                #song-pos-inline label.container { display: flex !important; flex-direction: row !important; align-items: center !important; gap: 10px !important; width: 100% !important; margin: 0 !important; }
+                #song-pos-inline span[data-testid="block-info"] { margin: 0 !important; white-space: nowrap !important; flex-shrink: 0 !important; }
+                #song-pos-inline input { width: 80px !important; min-width: 60px !important; padding: 4px 8px !important; }
+                </style>""", elem_id="song-pos-css")
+                song_pos_number = gr.Number(value=lambda: SONG_POS[0], label="Song position (frames)", precision=0, minimum=0, scale=4, elem_id="song-pos-inline")
+                song_add_btn = gr.Button("+ Add", scale=1, min_width=60)
+                song_auto_checkbox = gr.Checkbox(value=lambda: SONG_AUTO[0], label="Auto-add", scale=2)
+            if not update_form:
+                song_pos_number.change(fn=set_song_pos, inputs=[song_pos_number], outputs=None)
+                song_auto_checkbox.change(fn=set_song_auto, inputs=[song_auto_checkbox], outputs=None)
             custom_guide_def = model_def.get("custom_guide", None)
             any_custom_guide= custom_guide_def is not None
             any_mesh_input = "3d" in model_metadata.custom_guide_kinds(model_def)  # the input kinds model discovery (Deepy, MCP) reports
@@ -13795,7 +13893,9 @@ def generate_media_tab(update_form = False, state_dict = None, ui_defaults = Non
             wizard_prompt_info_html = render_prompt_info_label(wizard_prompt_label, model_type, model_def, "wizard")
             with gr.Column(visible=advanced_prompt, elem_classes=["wangp-prompt-tools-stack"]) as prompt_column_advanced:
                 prompt_info_label = gr.HTML(value=prompt_info_html, visible=True, elem_classes=["wangp-prompt-tools-anchor"])
+                prompt_clear_btn, prompt_select_btn, prompt_copy_btn = prompt_clipboard_buttons()
                 prompt = gr.Textbox(visible=advanced_prompt, label=prompt_label, value=launch_prompt, lines=3, elem_id=PROMPT_ADVANCED_ELEM_ID, elem_classes=["wangp-voice-prompt"])
+                if not update_form: bind_prompt_clipboard_buttons(prompt_clear_btn, prompt_select_btn, prompt_copy_btn, prompt, PROMPT_ADVANCED_ELEM_ID)
 
             with gr.Column(visible=not advanced_prompt and len(variables) > 0) as prompt_column_wizard_vars:
                 gr.Markdown("<B>Please fill the following input fields to adapt automatically the Prompt:</B>")
@@ -14804,7 +14904,8 @@ def generate_media_tab(update_form = False, state_dict = None, ui_defaults = Non
             audio_inputs_refresh.change(fn=refresh_audio_inputs, inputs=[state, audio_prompt_type, video_prompt_type, image_mode], outputs=[audio_guide, audio_guide2, audio_guide3, speakers_locations_row, remove_background_sound, normalize_audio_volumes, audio_prompt_type_custom_option, audio_options_row, audio_guide_row, force_control_video_trim], show_progress="hidden", queue=False)
             prompt_enhancer_mode_dropdown.input(fn=build_prompt_enhancer_value, inputs=[prompt_enhancer_mode_dropdown, prompt_enhancer_think], outputs=[prompt_enhancer], show_progress="hidden")
             prompt_enhancer_think.input(fn=build_prompt_enhancer_value, inputs=[prompt_enhancer_mode_dropdown, prompt_enhancer_think], outputs=[prompt_enhancer], show_progress="hidden")
-            image_prompt_type_radio.change(fn=refresh_image_prompt_type_radio, inputs=[state, image_prompt_type, image_prompt_type_radio, video_prompt_type], outputs=[image_prompt_type, image_start_row, image_end_row, video_source, input_video_strength, keep_frames_video_source, image_prompt_type_endcheckbox], show_progress="hidden").then(fn=None, inputs=None, outputs=None, js="() => window.wangpRefreshInputModes()")
+            song_add_btn.click(fn=song_pos_add, inputs=[song_pos_number, video_length], outputs=[song_pos_number], show_progress="hidden")
+            image_prompt_type_radio.change(fn=refresh_image_prompt_type_radio, inputs=[state, image_prompt_type, image_prompt_type_radio, video_prompt_type], outputs=[image_prompt_type, image_start_row, image_end_row, video_source, input_video_strength, keep_frames_video_source, image_prompt_type_endcheckbox, continue_no_join_checkbox], show_progress="hidden").then(fn=None, inputs=None, outputs=None, js="() => window.wangpRefreshInputModes()")
             image_prompt_type_endcheckbox.change(fn=refresh_image_prompt_type_endcheckbox, inputs=[state, image_prompt_type, image_prompt_type_radio, image_prompt_type_endcheckbox, video_prompt_type], outputs=[image_prompt_type, image_end_row, input_video_strength] ) 
             video_prompt_type_image_refs.input(fn=refresh_video_prompt_type_image_refs, inputs = [state, video_prompt_type, video_prompt_type_image_refs,image_mode, image_prompt_type], outputs = [video_prompt_type, image_refs_row, remove_background_images_ref,  image_refs_relative_size, frames_positions,video_guide_outpainting_col, input_video_strength], show_progress="hidden")
             enhancer_label_inputs = [image_mode, video_prompt_type, image_prompt_type, image_start, image_end, image_refs, image_guide, image_mask_guide, video_source]
@@ -15278,6 +15379,7 @@ def generate_media_tab(update_form = False, state_dict = None, ui_defaults = Non
                 ).then(finalize_generation,
                     inputs= [state], 
                     outputs= [gallery_tabs, current_gallery_tab, output, *strip_states, abort_btn, earlystop_btn, generate_btn, add_to_queue_btn, current_gen_column, gen_info]
+                ).then(fn=lambda: SONG_POS[0], inputs=None, outputs=[song_pos_number], show_progress="hidden"
                 ).then(
                     fn=lambda s: gr.Accordion(open=False) if len(get_gen_info(s).get("queue", [])) <= 1 else gr.update(),
                     inputs=[state],
@@ -15317,6 +15419,7 @@ def generate_media_tab(update_form = False, state_dict = None, ui_defaults = Non
                     inputs=[state],
                     outputs=[gallery_tabs, current_gallery_tab, output, *strip_states, abort_btn, earlystop_btn, generate_btn, add_to_queue_btn, current_gen_column, gen_info, queue_accordion, state],
                     trigger_mode="always_last"
+                ).then(fn=lambda: SONG_POS[0], inputs=None, outputs=[song_pos_number], show_progress="hidden"
                 ).then(
                     unload_model_if_needed,
                      inputs= [state],

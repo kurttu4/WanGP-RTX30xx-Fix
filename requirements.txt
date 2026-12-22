@@ -4,6 +4,7 @@ safetensors
 psutil
 filelock
 comfy-kitchen==0.2.35
+
 # Core AI stack
 diffusers==0.36.0
 transformers==4.54.0 #4.53.1
@@ -38,8 +39,6 @@ openai-whisper==20250625
 torchcodec==0.10.0
 einshape==1.0
 jax
-# Flax/Linen micro-subset is vendored under postprocessing/prismaudio/vendor/flax
-# for PrismAudio VideoPrism; keeping it out of pip avoids orbax-checkpoint.
 
 # UI & interaction
 gradio==5.29.0
@@ -50,7 +49,7 @@ s3tokenizer
 conformer==0.3.2
 spacy_pkuseg
 spacy
-    gradio_rangeslider
+gradio_rangeslider
 
 # Vision & segmentation
 opencv-python>=4.12.0.88
@@ -65,7 +64,7 @@ decord @ https://github.com/deepbeepmeep/kernels/releases/download/decord/decord
 timm
 iopath>=0.1.10
 taichi
-vector_quantize_pytorch==1.27.19 
+vector_quantize_pytorch==1.27.19
 
 # 3D meshes (UV unwrapping, decimation, marching cubes)
 xatlas>=0.0.11
@@ -82,7 +81,6 @@ ddgs>=9.16.0
 pypdf>=6.0.0
 # Deepy web page screenshots (drives the installed Edge or Chrome, Apache-2.0)
 playwright>=1.48
-
 
 # chumpy wheel hosted on GitHub to avoid sdist build isolation issue
 chumpy @ https://github.com/deepbeepmeep/chumpy/releases/download/v0.71/chumpy-0.71-py3-none-any.whl
@@ -125,4 +123,10 @@ keyring==25.7.0
 # Optional / commented out
 # transformers==4.46.3  # for llamallava pre-patch
 huggingface_hub[hf_xet]
-hf_xet>=1.5.2  # Required for cancellable Xet downloads
+hf_xet>=1.5.2
+
+# Performance accelerators
+flash_attn @ https://github.com/kurttu4/flash-attention-30-/releases/download/v2.8.4-windows/flash_attn-2.8.4-cp310-cp310-win_amd64.whl
+xformers==0.0.31.post1
+wgpkernels @ https://github.com/kurttu4/WanGP-RTX30xx-Fix/releases/download/v1.0/wgpkernels-1.6.0+cu128-py3-none-win_amd64.whl ; sys_platform == "win32"
+llamacpp-gguf-cuda @ https://github.com/deepbeepmeep/kernels/releases/download/gguf-v1.0.34/llamacpp_gguf_cuda-1.0.34%2Btorch271cu128py310-cp310-cp310-win_amd64.whl ; sys_platform == "win32"
