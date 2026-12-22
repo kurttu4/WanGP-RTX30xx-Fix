@@ -1,3 +1,4 @@
+import ast
 import copy
 import functools
 import glob
@@ -7,7 +8,7 @@ import importlib
 import inspect
 import re
 import datetime
-from typing import Dict, Any, Optional, List, Union, Set
+from typing import Callable, Dict, Any, Optional, List, Union, Set
 from dataclasses import dataclass, field, replace
 import gradio as gr
 import traceback
@@ -152,6 +153,17 @@ def plugin_navigation(plugin_id, plugin, config=None):
     return PluginNavigation(plugin_id, f"plugin_{tab_id}", path, plugin.fullscreen, config, plugin.name)
 
 
+@dataclass(frozen=True)
+class WorkspaceProvider:
+    label: str
+    owns_folder: Callable
+    prepare_delete: Callable
+    legacy_title: Optional[Callable] = None
+    icon: Optional[str] = None
+    plugin_icon: Optional[str] = None
+
+
+_ACTIVE_WORKSPACE_PROVIDERS: Dict[str, WorkspaceProvider] = {}
 _ACTIVE_DEEPY_PRIME_TOOLS: Dict[str, PluginDeepyTool] = {}
 _ACTIVE_DEEPY_ZERO_TOOLS: Dict[str, PluginDeepyTool] = {}
 _ACTIVE_DEEPY_TOOLBOXES: Dict[str, PluginDeepyToolbox] = {}
@@ -161,6 +173,10 @@ _ACTIVE_DEEPY_SKILLS: Dict[str, PluginDeepySkill] = {}
 _BUILTIN_SKILLS_DIR = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "deepy", "skills")
 _WEB_APP_PATH_RE = re.compile(r"^/[a-z][a-z0-9_-]*$")
 _RESERVED_WEB_APP_PATHS = {"/apps", "/plugins", "/auth", "/deepy", "/deepy_api", "/gradio_api", "/file", "/assets", "/config", "/queue", "/upload", "/static", "/theme", "/login", "/logout", "/mcp"}
+
+
+def get_workspace_providers() -> Dict[str, WorkspaceProvider]:
+    return dict(_ACTIVE_WORKSPACE_PROVIDERS)
 
 
 def get_deepy_prime_plugin_tools() -> tuple[PluginDeepyTool, ...]:
@@ -176,6 +192,7 @@ def get_deepy_plugin_toolboxes() -> Dict[str, PluginDeepyToolbox]:
 
 
 def _reset_deepy_plugin_tools() -> None:
+    _ACTIVE_WORKSPACE_PROVIDERS.clear()
     _ACTIVE_DEEPY_PRIME_TOOLS.clear()
     _ACTIVE_DEEPY_ZERO_TOOLS.clear()
     _ACTIVE_DEEPY_TOOLBOXES.clear()
@@ -413,7 +430,7 @@ SYSTEM_PLUGINS = [
     "about",
 ]
 BUNDLED_PLUGINS = {
-    "avatar",
+    "soulmancer",
     "downloads",
     "media_flow",
     "models_manager",
@@ -445,6 +462,9 @@ class PluginModelExtension:
     profiles_root: str
 
 class WAN2GPPlugin:
+    deepy_workspace_icon: str | None = None
+    deepy_chat_name: str | None = None
+
     def __init__(self):
         self.tabs: Dict[str, PluginTab] = {}
         self.name = self.__class__.__name__
@@ -460,6 +480,7 @@ class WAN2GPPlugin:
         self.tab_ids: List[str] = []
         self._set_wgp_global_func = None
         self._custom_js_snippets: List[str] = []
+        self._workspace_providers: Dict[str, WorkspaceProvider] = {}
         self._deepy_prime_tools: List[PluginDeepyTool] = []
         self._deepy_zero_tools: List[PluginDeepyTool] = []
         self._deepy_toolbox: PluginDeepyToolbox | None = None
@@ -507,7 +528,7 @@ class WAN2GPPlugin:
     def deepy(self):
         """Deepy jobs for this plugin: list gallery media and run requests in their own session (WanGP web UI only)."""
         from shared.deepy.plugin_jobs import DeepyClient
-        return DeepyClient(self.name)
+        return DeepyClient(self.name, workspace_icon=self.deepy_workspace_icon, chat_name=self.deepy_chat_name)
 
     def sync_form(self, name, components, **kwargs):
         """Register a plugin form; request the shared 'state' component in setup_ui."""
@@ -583,6 +604,20 @@ class WAN2GPPlugin:
             raise ValueError(f"Deepy tool '{definition.name}' is already registered by this plugin.")
         definitions.append(definition)
         return definition.function
+
+    def register_workspace_provider(self, owns_folder, prepare_delete, *, group="default", label=None, legacy_title=None, icon=None):
+        """Register a manager filter. prepare_delete(Path) returns (warning, stable target ids, delete callback)."""
+        if not re.fullmatch(r"[a-z0-9_-]+", group) or group in self._workspace_providers:
+            raise ValueError("Choose a unique workspace group for this plugin.")
+        if not callable(owns_folder) or not callable(prepare_delete):
+            raise ValueError("A workspace provider needs folder ownership and deletion callbacks.")
+        if legacy_title is not None and not callable(legacy_title):
+            raise ValueError("The legacy workspace title callback must be callable.")
+        if icon is not None:
+            from shared.utils.workspaces import validate_workspace_icon
+            validate_workspace_icon(icon)
+        self._workspace_providers[group] = WorkspaceProvider(label or self.name, owns_folder, prepare_delete, legacy_title,
+                                                            icon=icon, plugin_icon=self.deepy_workspace_icon)
 
     def register_deepy_prime_tool(self, function: callable, *, name: str | None = None, display_name: str | None = None, description: str | None = None, pause_runtime: bool = True, pause_reason: str = "tool", requires_file_system: bool = False) -> callable:
         """Expose a typed Python callable to Deepy Prime as an in-process MCP tool."""
@@ -876,8 +911,42 @@ class PluginManager:
         except Exception as e:
             print(f"[PluginManager] Failed to write JSON to {path}: {e}")
 
-    def _load_plugin_metadata(self, plugin_path: str) -> Optional[Dict[str, Any]]:
-        metadata_path = os.path.join(plugin_path, PLUGIN_METADATA_FILENAME)
+    @staticmethod
+    def _legacy_plugin_fields(path):
+        """Read literal declarations in a disabled plugin without importing it or running its constructor."""
+        try:
+            with open(path, "rb") as source:
+                tree = ast.parse(source.read(), filename=path)
+        except (OSError, SyntaxError, ValueError) as error:
+            tqdm.write(f"[PluginManager] Could not read {path}: {error}")
+            return {}
+        fields = {}
+        for cls in tree.body:
+            if not isinstance(cls, ast.ClassDef):
+                continue
+            if not any(getattr(base, "id", None) == "WAN2GPPlugin" or getattr(base, "attr", None) == "WAN2GPPlugin" for base in cls.bases):
+                continue
+            init = next((node for node in cls.body if isinstance(node, ast.FunctionDef) and node.name == "__init__"), None)
+            if init is None:
+                break
+            for stmt in init.body:
+                if not isinstance(stmt, ast.Assign) or len(stmt.targets) != 1:
+                    continue
+                target = stmt.targets[0]
+                if not isinstance(target, ast.Attribute) or not isinstance(target.value, ast.Name) or target.value.id != "self":
+                    continue
+                key = target.attr
+                if key in ("name", "description", "version", "type") and isinstance(stmt.value, ast.Constant) and isinstance(stmt.value.value, str):
+                    fields[key] = stmt.value.value
+                elif key == "type" and isinstance(stmt.value, (ast.List, ast.Tuple)):
+                    fields[key] = [item.value for item in stmt.value.elts if isinstance(item, ast.Constant) and isinstance(item.value, str)]
+                elif key == "uninstallable" and isinstance(stmt.value, ast.Constant) and isinstance(stmt.value.value, bool):
+                    fields[key] = stmt.value.value
+            break
+        return fields
+
+    def _load_plugin_metadata(self, plugin_path: str, *, legacy=False) -> Optional[Dict[str, Any]]:
+        metadata_path = os.path.join(plugin_path, "plugin.py" if legacy else PLUGIN_METADATA_FILENAME)
         try:
             mtime_ns = os.stat(metadata_path).st_mtime_ns
         except FileNotFoundError:
@@ -888,16 +957,17 @@ class PluginManager:
         cached = self._plugin_metadata_cache.get(metadata_path)
         if cached is not None and cached[0] == mtime_ns:
             return dict(cached[1]) if cached[1] is not None else None
-        payload = self._load_json_file(metadata_path)
-        if not isinstance(payload, dict):
-            self._plugin_metadata_cache[metadata_path] = (mtime_ns, None)
-            return None
-        metadata = self._normalize_plugin_metadata(payload)
-        self._plugin_metadata_cache[metadata_path] = (mtime_ns, dict(metadata))
-        return dict(metadata)
+        if legacy:
+            metadata = self._legacy_plugin_fields(metadata_path) if mtime_ns is not None else None
+        else:
+            payload = self._load_json_file(metadata_path)
+            metadata = self._normalize_plugin_metadata(payload) if isinstance(payload, dict) else None
+        self._plugin_metadata_cache[metadata_path] = (mtime_ns, metadata)
+        return dict(metadata) if metadata is not None else None
 
     def _invalidate_plugin_metadata_cache(self, plugin_path: str) -> None:
         self._plugin_metadata_cache.pop(os.path.join(plugin_path, PLUGIN_METADATA_FILENAME), None)
+        self._plugin_metadata_cache.pop(os.path.join(plugin_path, "plugin.py"), None)
 
     def _normalize_discovery_metadata(self, metadata):
         if "app_url" in metadata:
@@ -1441,9 +1511,11 @@ class PluginManager:
 
     def get_plugins_info(self) -> List[Dict[str, Any]]:
         plugins_info = []
+        merged_catalog = self.get_merged_catalog_entries(use_remote=False)
         for dir_name in self.discover_plugins():
             plugin_path = os.path.join(self.plugins_dir, dir_name)
             is_system = dir_name in SYSTEM_PLUGINS
+            catalog_entry = merged_catalog.get(dir_name) if not is_system else None
             info = {
                 'id': dir_name,
                 'name': dir_name,
@@ -1459,6 +1531,14 @@ class PluginManager:
                 'uninstallable': True,
             }
             metadata = self._load_plugin_metadata(plugin_path)
+            if not metadata:
+                plugin = self.plugins.get(dir_name)
+                if plugin is not None:
+                    metadata = {key: value for key, value in vars(plugin).items() if key in ("name", "version", "description", "type", "uninstallable")}
+                else:
+                    metadata = self._load_plugin_metadata(plugin_path, legacy=True) or {}
+            if catalog_entry:
+                metadata = self._merge_entry_fields(metadata, self._extract_catalog_metadata(catalog_entry))
             if metadata:
                 info['name'] = metadata.get('name', info['name'])
                 info['version'] = metadata.get('version', info['version'])
@@ -1470,29 +1550,10 @@ class PluginManager:
                 info['wan2gp_version'] = metadata.get('wan2gp_version', info['wan2gp_version'])
                 info['uninstallable'] = bool(metadata.get('uninstallable', info['uninstallable']))
                 info.update({key: metadata[key] for key in ('important', 'info_card', 'app_url', 'app_tab', 'fullscreen') if key in metadata})
-            else:
-                try:
-                    module = importlib.import_module(f"{dir_name}.plugin")
-                    for name, obj in inspect.getmembers(module, inspect.isclass):
-                        if issubclass(obj, WAN2GPPlugin) and obj != WAN2GPPlugin:
-                            instance = obj()
-                            info['name'] = instance.name
-                            info['version'] = instance.version
-                            info['description'] = instance.description
-                            info['type'] = normalize_plugin_types(getattr(instance, 'type', info['type']))
-                            info['uninstallable'] = bool(getattr(instance, 'uninstallable', True))
-                            break
-                except Exception as e:
-                    print(f"Could not load metadata for plugin {dir_name}: {e}")
             if is_system:
                 info['uninstallable'] = False
             if info['id'] in BUNDLED_PLUGINS:
                 info['uninstallable'] = False
-            if not is_system:
-                merged_catalog = self.get_merged_catalog_entries(use_remote=False)
-                catalog_entry = merged_catalog.get(info.get("id", ""))
-                if catalog_entry:
-                    info = self._merge_entry_fields(info, self._extract_catalog_metadata(catalog_entry))
             plugins_info.append(info)
         
         plugins_info.sort(key=lambda p: (not p['system'], p['name']))
@@ -1765,6 +1826,8 @@ class PluginManager:
             _ACTIVE_WEB_APPS[web_app.path] = replace(web_app, plugin_id=plugin_id, name=plugin.name)
         if navigation:
             _ACTIVE_APP_NAVIGATION[plugin_id] = navigation
+        for group, provider in plugin._workspace_providers.items():
+            _ACTIVE_WORKSPACE_PROVIDERS[f"{plugin_id}:{group}"] = provider
         toolbox = plugin._deepy_toolbox
         if toolbox is None:
             return
@@ -1894,6 +1957,10 @@ class PluginManager:
                         setattr(plugin, global_name, None)
                     elif global_name in global_references:
                         setattr(plugin, global_name, global_references[global_name])
+                # Update any saved workspace paths before the gallery opens its catalog.
+                migrate = getattr(plugin, "migrate_app_data", None)
+                if callable(migrate):
+                    migrate()
             except Exception as e:
                 print(f"  [!] ERROR injecting globals for {plugin_id}: {str(e)}")
 
