@@ -50,8 +50,8 @@ jobs:
             BASE=$(git merge-base HEAD upstream/main)
             git checkout -B upstream-sync "$BASE"
             git checkout upstream/main -- .
-            git checkout HEAD -- .github/
-            git clean -fd -- .github/
+            git rm -rf --ignore-unmatch .github/
+            git checkout main -- .github/
             git add -A
             git commit -m "Upstream changes for manual conflict resolution"
             git push origin upstream-sync --force
