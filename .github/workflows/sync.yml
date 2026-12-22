@@ -33,7 +33,7 @@ jobs:
           # Первый запуск: фиксируем текущий upstream/main (который уже влит вручную)
           if [ ! -f "$MARKER" ]; then
             echo "$UPSTREAM_SHA" > "$MARKER"
-            git add "$MARKER"
+            git add -f "$MARKER"
             git commit -m "Initialize upstream sync marker ($SHORT_SHA)"
             git push origin main
             echo "Initialized sync marker at $SHORT_SHA."
@@ -51,7 +51,7 @@ jobs:
 
           if [ ! -s /tmp/upstream.patch ]; then
             echo "$UPSTREAM_SHA" > "$MARKER"
-            git add "$MARKER"
+            git add -f "$MARKER"
             git commit -m "Auto-sync marker with upstream/main ($SHORT_SHA)"
             git push origin main
             echo "No changes outside .github, marker updated."
@@ -62,6 +62,7 @@ jobs:
           if git apply --3way /tmp/upstream.patch; then
             echo "$UPSTREAM_SHA" > "$MARKER"
             git add -A
+            git add -f "$MARKER"
             git commit -m "Auto-sync with upstream/main ($SHORT_SHA)"
             git push origin main
             echo "Synced cleanly to $SHORT_SHA."
@@ -75,6 +76,7 @@ jobs:
             git checkout main -- .github/
             echo "$UPSTREAM_SHA" > "$MARKER"
             git add -A
+            git add -f "$MARKER"
             git commit -m "Upstream changes for manual conflict resolution ($SHORT_SHA)"
             git push origin upstream-sync --force
             echo "::error::Merge conflict detected! Open PR: https://github.com/${GITHUB_REPOSITORY}/compare/main...upstream-sync"
