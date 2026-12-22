@@ -48,6 +48,7 @@ jobs:
           else
             # Если ты и автор поменяли одни и те же строки — отменяем слияние, чтобы не сломать репозиторий
             git merge --abort
-            echo "::error::Merge conflict detected! Sync manually to keep your changes."
+            git push origin upstream/main:refs/heads/upstream-sync --force
+            echo "::error::Merge conflict detected! Open a PR: main <- upstream-sync to resolve in browser."
             exit 1
           fi
