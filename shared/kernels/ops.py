@@ -76,6 +76,7 @@ def _lora_output(out, y, factor, scale, rank_first):
     return True
 
 
+_lora_output.device_scale = _lora_triton is not None
 offload.register_lora_output(_lora_output)
 if _triton is not None:  # the row stores of CUDA graph loops over row ranges (offload's RowSource preparation)
     from . import row_loop_triton as _row_loop_triton
@@ -389,7 +390,7 @@ def _swiglu_of_linear(layer, x):
     out, (y, factor, scale, rank_first) = split
     if _lora_triton.supported(out, y, factor, rank_first):
         return _lora_triton.swiglu_(out, y, factor, scale, rank_first)
-    out.addmm_(y, factor if rank_first else factor.T, beta=1, alpha=scale)
+    out.addmm_(y, factor if rank_first else factor.T, beta=1, alpha=offload.lora_schedule.scalar(scale))
     return swiglu([out])
 
 
@@ -415,7 +416,7 @@ def _lora_linear_residual_(layer, x, residual, scale):
     if _lora_residual_kernel[layer]:
         _lora_triton.residual_(residual, out, y, factor, lora_scale, rank_first, scale)
         return True
-    out.addmm_(y, factor if rank_first else factor.T, beta=1, alpha=lora_scale)
+    out.addmm_(y, factor if rank_first else factor.T, beta=1, alpha=offload.lora_schedule.scalar(lora_scale))
     residual.add_(out) if scale is None else residual.addcmul_(out, scale)
     return True
 
@@ -806,7 +807,7 @@ def frame_mlp(x_list, fc1, fc2, act, residual, gate):
     return mlp(x_list, fc1, fc2, act, residual=residual, segments=gate_segments(gate, batch, tokens))
 
 
-def _mlp_ranged(x_list, fc1, fc2, act, up, prefix, residual, gate, segments, lora_rows):
+def _mlp_ranged(x_list, fc1, fc2, act, up, prefix, residual, gate, segments, lora_rows, row_multiple):
     """mlp() with one of the model's own LoRAs on some rows: these rows through the FFN apart with the LoRA on, the rows before and
     after them without it, each range by its own chunks."""
     x = take(x_list)
@@ -823,11 +824,11 @@ def _mlp_ranged(x_list, fc1, fc2, act, up, prefix, residual, gate, segments, lor
                                                                        None if source.fill_at is None else lambda start, step, count, first=first: source.fill_at(first + start, step, count))
         with lora_rows.on() if on else nullcontext():
             mlp([rows], fc1, fc2, act, up=up, prefix=None if prefix is None else prefix[first:last], residual=None if target is None else target[first:last],
-                gate=gate, segments=_span_segments(segments, first, last))
+                gate=gate, segments=_span_segments(segments, first, last), row_multiple=row_multiple)
     return (x if target is None else target).view(shape)
 
 
-def mlp(x_list, fc1, fc2, act, *, up=None, prefix=None, residual=None, gate=None, segments=None, lora_rows=None):
+def mlp(x_list, fc1, fc2, act, *, up=None, prefix=None, residual=None, gate=None, segments=None, lora_rows=None, row_multiple=1):
     """fc2(act(fc1(x))) by chunks of tokens (mlp_chunk_rows): each chunk's output replaces its input rows, or is added to residual
     scaled by gate and written into residual. x, handed off in x_list, and residual have shape (..., dim) and are contiguous.
     act: 'gelu' (tanh approximation), 'gelu_erf', 'silu', 'situ' (fc1 rows value | gate), 'swiglu' (fc1 rows gate | value), or
@@ -841,9 +842,10 @@ def mlp(x_list, fc1, fc2, act, *, up=None, prefix=None, residual=None, gate=None
     x may be an mmgp offload.RowSource: each chunk of rows is made (its fill) just before fc1 reads it, so that the input is never whole (a
     normalized and modulated copy of the residual: a chunk reads its own rows before its output is added; without residual the output is a new
     tensor), or prepared for fc1 in one pass where the source makes fc1's format's form (its fused kinds: rms_norm_modulate_source).
+    row_multiple rounds the chunk size up to whole groups within each segment when smaller GEMMs change projection rounding.
     lora_rows: the rows (flattened tokens) that one of the model's own LoRAs applies to (an mmgp offload.InternalLoraRows)."""
     if _own_lora(lora_rows, fc1, fc2, up):
-        return _mlp_ranged(x_list, fc1, fc2, act, up, prefix, residual, gate, segments, lora_rows)
+        return _mlp_ranged(x_list, fc1, fc2, act, up, prefix, residual, gate, segments, lora_rows, row_multiple)
     x = take(x_list)
     source = x if isinstance(x, offload.RowSource) else None
     shape, dim = x.shape, x.shape[-1]
@@ -858,7 +860,9 @@ def mlp(x_list, fc1, fc2, act, *, up=None, prefix=None, residual=None, gate=None
     # working set per row: the fc1 (and up) output, plus the concatenated fc2 input that coexists with it for a prefix MLP
     width = fc1.out_features + (0 if up is None else up.out_features) + (0 if prefix is None else prefix.shape[-1] + fc1.out_features)
     rows = total if _mlp_probing else mlp_chunk_rows(total, width * x.dtype.itemsize, x.device, double=up is not None or prefix is not None)
-    if (MLP_PROBE and not _mlp_probing and prefix is None and rows < total
+    if row_multiple > 1:
+        rows = min(total, -(-rows // row_multiple) * row_multiple)
+    elif (MLP_PROBE and not _mlp_probing and prefix is None and rows < total
             and cuda_inference(source.fill(0, 1) if source is not None else x, dtypes=_LORA_DTYPES)):
         # a chunk size that this GPU computes faster per row than the rule's, when its probe knows one
         rows = _probed_chunk_rows(x, out, fc1, fc2, act, up, residual, gate if segments is None else segments[0][2], rows)
@@ -1195,24 +1199,46 @@ def matrix_rope(x_list, freqs):
     return output.add_(x).reshape(shape).to(dtype)
 
 
-def rounded_norm_rope_(x, rope, norm=None, *, interleaved=False, source=None):
+def rounded_rms_rope_(x, rope, norm, *, bias=None, rotated=None):
+    """Consume x, apply FP32 per-head RMSNorm and split-half rotation with rounding after each.
+    Return the rotated x for a query. With a separate, disjoint destination rotated, write the
+    rotation there and return the normalized, unrotated keys for the cache. Both x and rotated can be overwritten."""
+    out = x if rotated is None else rotated
+    weight = norm.weight
+    if (_triton is not None and cuda_inference(x) and x.ndim == 4 and x.size(-1) == 128 and 0 < x.numel() < 2**31
+            and x.is_contiguous() and out.is_contiguous() and out.shape == x.shape and out.dtype == x.dtype and out.device == x.device
+            and weight is not None and weight.shape == (128,) and weight.is_contiguous() and weight.device == x.device
+            and rope.shape == (1, x.size(1), 1, 64, 2) and rope.dtype == torch.float32 and rope.device == x.device and rope.is_contiguous()
+            and (bias is None or (bias.shape == (128,) and bias.device == x.device and bias.dtype == x.dtype and bias.is_contiguous()))
+            and choose("Rounded RMSNorm + RoPE", owned_triton=True)):
+        _triton.rounded_rope_(out, x, rope, False, bias, (weight, norm.eps, rotated is not None))
+        return x
+    raw = norm(x)
+    rounded_norm_rope_(out, rope, source=raw, bias=bias)
+    return out if rotated is None else raw
+
+
+def rounded_norm_rope_(x, rope, norm=None, *, interleaved=False, source=None, bias=None):
     """Native per-head norm, rounded to the projection dtype, then paired FP32 rotation into x; of source (same shape) instead of x when
-    given, x then only written."""
+    given, x then only written. Optional channel bias is added after rounding the rotation."""
     source = x if source is None else source
     if (x.ndim != 4 or rope.ndim != 5 or rope.device != x.device or rope.size(0) not in (1, x.size(0))
             or rope.size(1) != x.size(1) or rope.size(2) not in (1, x.size(2)) or rope.shape[-2:] != (x.size(3) // 2, 2)
             or x.size(3) % 2):
         raise ValueError("Expected a full rotary table for the projection's tokens, heads and channel pairs.")
     if (_triton is not None and cuda_inference(x, dtypes=(torch.bfloat16, torch.float16))
-            and x.shape[-1] in (32, 64, 128, 256) and x.stride(-1) == 1):
+            and x.shape[-1] in (32, 64, 128, 256) and x.stride(-1) == 1
+            and (bias is None or (bias.shape == (x.size(-1),) and bias.device == x.device and bias.dtype == x.dtype and bias.is_contiguous()))):
         normalized = source if norm is None else norm(source)
-        return _triton.rounded_rope_(x, normalized, rope, interleaved)
+        return _triton.rounded_rope_(x, normalized, rope, interleaved, bias)
     rows = max(1, (64 << 20) // (x.shape[0] * x.shape[2] * x.shape[3] * 4))
     for first in range(0, x.size(1), rows):
         part = source[:, first:first + rows]
         values = (part if norm is None else norm(part).to(x.dtype)).float()
         table = rope[:, first:first + rows]
         x[:, first:first + rows].copy_(paired_rope_(values, table[..., 0], table[..., 1], interleaved=interleaved))
+    if bias is not None:
+        x.add_(bias)
 
 
 def paired_rope_(x, cosine, sine, scratch=None, *, interleaved=False):
