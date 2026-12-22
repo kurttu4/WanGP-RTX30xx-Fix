@@ -46,9 +46,15 @@ jobs:
             git commit -m "Auto-sync with upstream/main"
             git push origin main
           else
-            # Если ты и автор поменяли одни и те же строки — отменяем слияние, чтобы не сломать репозиторий
             git merge --abort
-            git push origin upstream/main:refs/heads/upstream-sync --force
+            BASE=$(git merge-base HEAD upstream/main)
+            git checkout -B upstream-sync "$BASE"
+            git checkout upstream/main -- .
+            git checkout HEAD -- .github/
+            git clean -fd -- .github/
+            git add -A
+            git commit -m "Upstream changes for manual conflict resolution"
+            git push origin upstream-sync --force
             echo "::error::Merge conflict detected! Open a PR: main <- upstream-sync to resolve in browser."
             exit 1
           fi
