@@ -30,7 +30,7 @@ jobs:
           SHORT_SHA=$(git rev-parse --short upstream/main)
           MARKER=".upstream-sync-sha"
 
-          # Первый запуск: фиксируем текущий upstream/main (который уже влит вручную)
+          # Первый запуск: фиксируем текущий upstream/main
           if [ ! -f "$MARKER" ]; then
             echo "$UPSTREAM_SHA" > "$MARKER"
             git add -f "$MARKER"
@@ -46,39 +46,46 @@ jobs:
             exit 0
           fi
 
-          # Берём только новые изменения автора с момента последней синхронизации (без .github/)
-          git diff --binary "$BASE" "$UPSTREAM_SHA" -- . ':!.github/' > /tmp/upstream.patch
+          # Настоящий 3-way merge в памяти между BASE, main и новым upstream/main
+          set +e
+          MERGE_OUT=$(git merge-tree --write-tree --name-only --merge-base="$BASE" HEAD "$UPSTREAM_SHA" 2>&1)
+          MERGE_RC=$?
+          set -e
 
-          if [ ! -s /tmp/upstream.patch ]; then
-            echo "$UPSTREAM_SHA" > "$MARKER"
-            git add -f "$MARKER"
-            git commit -m "Auto-sync marker with upstream/main ($SHORT_SHA)"
-            git push origin main
-            echo "No changes outside .github, marker updated."
-            exit 0
-          fi
+          TREE=$(printf '%s\n' "$MERGE_OUT" | head -n 1)
 
-          # Пробуем аккуратно применить патч через 3-way merge
-          if git apply --3way /tmp/upstream.patch; then
-            echo "$UPSTREAM_SHA" > "$MARKER"
-            git add -A
-            git add -f "$MARKER"
-            git commit -m "Auto-sync with upstream/main ($SHORT_SHA)"
-            git push origin main
-            echo "Synced cleanly to $SHORT_SHA."
-          else
-            # Реальный конфликт на новых строках: готовим ветку upstream-sync для решения в браузере
-            git reset --hard HEAD
-            git clean -fd
-            git checkout -B upstream-sync "$BASE"
-            git checkout "$UPSTREAM_SHA" -- .
+          if [ "$MERGE_RC" -eq 0 ]; then
+            git read-tree --reset -u "$TREE"
             git rm -rf --ignore-unmatch .github/
             git checkout main -- .github/
             echo "$UPSTREAM_SHA" > "$MARKER"
             git add -A
             git add -f "$MARKER"
-            git commit -m "Upstream changes for manual conflict resolution ($SHORT_SHA)"
+
+            if git diff --cached --quiet; then
+              echo "No changes outside .github."
+              exit 0
+            fi
+
+            git commit -m "Auto-sync with upstream/main ($SHORT_SHA)"
+            git push origin main
+            echo "Synced cleanly to $SHORT_SHA."
+          else
+            # Реальный конфликт: создаём ветку upstream-sync от main (без ложных конфликтов)
+            CONFLICTS=$(printf '%s\n' "$MERGE_OUT" | tail -n +2 | sed '/^$/q' | sed '/^$/d')
+            echo "Conflicting files:"
+            printf '%s\n' "$CONFLICTS"
+
+            git checkout -B upstream-sync main
+            git read-tree --reset -u "$TREE"
+            git rm -rf --ignore-unmatch .github/
+            git checkout main -- .github/
+            echo "$UPSTREAM_SHA" > "$MARKER"
+            git add -A
+            git add -f "$MARKER"
+            git commit -m "Upstream changes ($SHORT_SHA) — resolve conflict markers before merging"
             git push origin upstream-sync --force
-            echo "::error::Merge conflict detected! Open PR: https://github.com/${GITHUB_REPOSITORY}/compare/main...upstream-sync"
+
+            echo "::error::Merge conflict in: $(echo "$CONFLICTS" | tr '\n' ' '). Edit these file(s) in branch 'upstream-sync' (remove <<<<<<< / ======= / >>>>>>>) and merge PR: https://github.com/${GITHUB_REPOSITORY}/compare/main...upstream-sync"
             exit 1
           fi
