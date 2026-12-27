@@ -26,7 +26,7 @@ from .vae_upsampler import X2_VAE_FILE, X2_VAE_INT8_FILE, X2_VAE_VALUE
 
 
 from .constants import (AUDIO_VAE_FILE, LATENT_UPSCALER_FILE, LATENT_UPSCALER_FOLDER, TEXT_ENCODER_FOLDER, VIDEO_VAE_FILE, VIDEO_VAE_FP8MIX_FILE, VIDEO_VAE_INT8_FILE,  # noqa: F401 (also read from here)
-                        REFVSR_UPSAMPLER, VIDEO_VAE_LIGHT_FILE, VIDEO_VAE_LIGHT_INT8_FILE, VIDEO_VAE_SOL_INT8_FILE)
+                        REFVSR_UPSAMPLER, VIDEO_VAE_CRISP_BF16_FILE, VIDEO_VAE_CRISP_INT8_FILE, VIDEO_VAE_LIGHT_FILE, VIDEO_VAE_LIGHT_INT8_FILE, VIDEO_VAE_SOL_INT8_FILE)
 VIDEO_VAE_SPLIT_INT8 = True  # comparison switch: the INT8 VAEs split their q / k / v projections too (decoder attention through the attention kit)
 VIDEO_VAE_ROWS_IN_PLACE = True  # comparison switch: the 16-bit VAEs keep their fused q / k / v rows in the checkpoint file (MMGP row views) instead of copying them apart at load
 ADALN_CURVE_DIM = 8
@@ -285,26 +285,51 @@ def _load_text_encoder(filename, dtype, distilled=False):
 def _load_video_vae(filename, qkv_splitting=True, upsampling=False, single_frame=False, image_decoder=False):
     lightvae = filename in (VIDEO_VAE_LIGHT_FILE, VIDEO_VAE_LIGHT_INT8_FILE)
     sol = filename == VIDEO_VAE_SOL_INT8_FILE
-    qkv_splitting = qkv_splitting and not sol  # Sol's windows read the fused q / k / v projection
+    crisp_by_name = filename in (VIDEO_VAE_CRISP_INT8_FILE, VIDEO_VAE_CRISP_BF16_FILE)
     filename = fl.locate_file(filename)
     stored, metadata = quant_router.load_metadata_state_dict(filename)
+    crisp = crisp_by_name or "anchor.query" in stored or "decoder.anchor.query" in stored
+    qkv_splitting = qkv_splitting and not sol and not crisp  # Sol/Crisp windows read the fused q / k / v projection
     dtype = stored["encoder.conv_in.weight"].dtype
     # the fused q / k / v rows of the decoder: grouped (q/k/v, heads, head_dim) in WanGP's qkv_split checkpoints, which MMGP splits as row
     # ranges; else (heads, q/k/v, head_dim) as released: 16-bit ones are read where they are, quantized ones are grouped at load (a copy)
     grouped = (metadata or {}).get("qkv_layout") == "grouped"
     in_place = VIDEO_VAE_ROWS_IN_PLACE and not grouped and next((tensor.dtype for key, tensor in stored.items() if key.endswith(".attn.to_qkv.weight")), None) in (torch.float16, torch.bfloat16)
     qkv_splitting = qkv_splitting or grouped  # grouped rows are not the layout the fused projection is read with
-    dtype = torch.float16 if dtype == torch.float32 else dtype  # checkpoint-native FP16/BF16; FP32 wastes VRAM for little precision
+    if crisp:
+        dtype = torch.bfloat16
+        meta = metadata or {}
+        crisp_cfg = {
+            "num_layers": int(meta.get("tela.num_layers", 24)),
+            "tap_at": int(meta.get("tela.tap_at", 20)),
+            "q_dil": tuple(int(x) for x in str(meta.get("tela.q_dil", "1,1,2,4")).split(",")),
+            "f_depth": int(meta.get("tela.f_depth", 1)),
+            "use_anchor": str(meta.get("tela.use_anchor", "1")) != "0",
+            "use_detail": str(meta.get("tela.use_detail", "1")) != "0",
+        }
+    else:
+        dtype = torch.float16 if dtype == torch.float32 else dtype  # checkpoint-native FP16/BF16; FP32 wastes VRAM for little precision
+        crisp_cfg = None
     print(f"Loading MiniMax H3 Video VAE '{filename}'...")
     with init_empty_weights(include_buffers=False):
-        vae = MiniMaxH3VideoVAE(upsampling=upsampling, decoder_num_layers=12 if lightvae else 36, single_frame=single_frame, image_decoder=image_decoder, sol=sol)
+        vae = MiniMaxH3VideoVAE(upsampling=upsampling, decoder_num_layers=12 if lightvae else 36, single_frame=single_frame, image_decoder=image_decoder, sol=sol, crisp=crisp, crisp_cfg=crisp_cfg)
     if sol:  # its output head and LayerNorm are stored and run in FP32
         vae.decoder.proj_out._lock_dtype = vae.decoder.norm_out._lock_dtype = torch.float32
+    elif crisp:
+        vae.decoder.norm_out._lock_dtype = torch.float32
     decoder_heads = vae.decoder.transformer_blocks[0].attn.heads
     split_map = get_video_vae_linear_split_map(decoder_heads * 64, decoder_heads, in_place) if qkv_splitting else None
     if split_map is not None:
         offload.split_linear_modules(vae, split_map)
     def preprocess(state_dict):
+        if crisp:
+            _keep_root = ("encoder.", "quant_conv.", "post_quant_conv.", "latents_mean", "latents_std", "decoder.")
+            for key in list(state_dict):
+                new_key = key if key.startswith(_keep_root) else "decoder." + key
+                if new_key.startswith("decoder.blocks."):
+                    new_key = "decoder.transformer_blocks." + new_key[len("decoder.blocks."):]
+                if new_key != key:
+                    state_dict[new_key] = state_dict.pop(key)
         if image_decoder:  # files laid out for other loaders of the 2D decoder: a mask token it never reads, a 2D post_quant_conv (a view)
             state_dict.pop("decoder.mask_token", None)
             if state_dict["post_quant_conv.weight"].ndim == 4:
