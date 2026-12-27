@@ -11789,6 +11789,23 @@ def extract_and_apply_source_images(file_path, current_settings):
     return sum(len(images) for images in restored.values())
 
 
+def use_video_prompt(state, input_file_list, choice, source):
+    if source != VIDEO.id:
+        input_file_list = unpack_strip_list(input_file_list)
+    file_list, file_settings_list = get_file_list(state, input_file_list, source)
+    if choice is not None and len(file_list) > 0:
+        choice = max(0, min(int(choice), len(file_list) - 1))
+        configs = file_settings_list[choice]
+        if configs is None or not str(configs.get("prompt") or "").strip():
+            gr.Info("No Prompt to Extract")
+            return gr.update(), gr.update()
+        extracted = str(configs.get("prompt", ""))
+        gr.Info("Prompt extracted")
+        return gr.update(value=extracted), gr.update(value=extracted)
+    gr.Info("No Prompt to Extract")
+    return gr.update(), gr.update()
+
+
 def use_video_settings(state, input_file_list, choice, source):
     gen = get_gen_info(state)
     if source != VIDEO.id:
@@ -14808,6 +14825,7 @@ def generate_media_tab(update_form = False, state_dict = None, ui_defaults = Non
                             video_info_eject_deleted_audio_btn = gr.Button("Eject Deleted File", min_width= 1, size ="sm")
                         with gr.Row(**default_visibility_false, elem_classes=["wangp-media-actions"] if floating_generate_button else []) as video_buttons_row:
                             video_info_extract_settings_btn = gr.Button("Extract Settings", min_width= 1, size ="sm")
+                            video_info_extract_prompt_btn = gr.Button("Extract Prompt", min_width= 1, size ="sm")
                             video_info_to_video_source_btn = gr.Button("To Video Source", min_width= 1, size ="sm", visible = any_video_source)
                             video_info_to_control_video_btn = gr.Button("To Control Video", min_width= 1, size ="sm", visible = any_control_video )
                             video_info_eject_video_btn = gr.Button("Eject Video", min_width= 1, size ="sm")
@@ -14831,6 +14849,7 @@ def generate_media_tab(update_form = False, state_dict = None, ui_defaults = Non
                             video_info_eject_deleted_app_btn = gr.Button("Eject Deleted File", min_width= 1, size ="sm")
                         with gr.Row(**default_visibility_false, elem_classes=["wangp-media-actions"] if floating_generate_button else []) as image_buttons_row:
                             video_info_extract_image_settings_btn = gr.Button("Extract Settings", min_width= 1, size ="sm")
+                            video_info_extract_image_prompt_btn = gr.Button("Extract Prompt", min_width= 1, size ="sm")
                             video_info_to_start_image_btn = gr.Button("To Start Image", size ="sm", min_width= 1, visible = any_start_image )
                             video_info_to_end_image_btn = gr.Button("To End Image", size ="sm", min_width= 1, visible = any_end_image)
                             video_info_to_image_mask_btn = gr.Button("To Mask Image", min_width= 1, size ="sm", visible = any_image_mask and False)
@@ -15105,6 +15124,12 @@ def generate_media_tab(update_form = False, state_dict = None, ui_defaults = Non
                 inputs =[target_state] + gen_inputs,
                 outputs= None
             ).then( fn=use_video_settings, inputs =[state, output, last_choice, gr.State("video")] , outputs= [refresh_form_trigger, model_choice_target])
+
+            gr.on(triggers=[video_info_extract_prompt_btn.click, video_info_extract_image_prompt_btn.click], fn=use_video_prompt,
+                inputs=[state, output, last_choice, gr.State("video")],
+                outputs=[prompt, wizard_prompt],
+                show_progress="hidden",
+            )
 
             gr.on( triggers=[video_info_extract_audio_settings_btn.click], fn=validate_wizard_prompt,
                 inputs= [state, wizard_prompt_activated_var, wizard_variables_var,  prompt, wizard_prompt, *prompt_vars] ,
