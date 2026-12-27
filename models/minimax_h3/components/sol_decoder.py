@@ -273,3 +273,195 @@ class MiniMaxH3SolDecoder3d(nn.Module):
         state.x[state.N:] = torch.cat([self.register_tokens[0].to(state.dtype), state.x.new_zeros(1, self.dim)]).repeat(state.nb, 1)
         for layer, block in enumerate(self.transformer_blocks):
             block(state, layer)
+
+
+class _CrispContentAnchor2D(nn.Module):
+    """Clip-wide static summary per (y, x): [mean, rms, 4-head learned-query attention pool] -> 512ch -> 3x residual 2D conv blocks."""
+
+    def __init__(self, dim=2048, ch=512, heads=4, head_dim=64, n_blocks=3, groups=32, time_chunk=8):
+        super().__init__()
+        self.heads, self.head_dim, self.dim, self.time_chunk = heads, head_dim, dim, time_chunk
+        self.k_proj = nn.Linear(dim, heads * head_dim, bias=False)
+        self.query = nn.Parameter(torch.zeros(heads, head_dim))
+        self.proj = nn.Linear(3 * dim, ch)
+        self.convs = nn.ModuleList([nn.Conv2d(ch, ch, 3, padding=1) for _ in range(n_blocks)])
+        self.norms = nn.ModuleList([nn.GroupNorm(groups, ch) for _ in range(n_blocks)])
+
+    def from_tokens(self, x_tokens, T, H, W):
+        HW, tc = H * W, self.time_chunk
+        scale = self.head_dim ** -0.5
+        logits = []
+        for t0 in range(0, T, tc):
+            t1 = min(t0 + tc, T)
+            e = x_tokens[t0 * HW:t1 * HW].view(1, t1 - t0, H, W, self.dim)
+            kk = self.k_proj(e.to(self.k_proj.weight.dtype)).view(1, t1 - t0, H, W, self.heads, self.head_dim)
+            logits.append((kk * self.query.to(kk.dtype)).sum(-1).float() * scale)
+        w = torch.softmax(torch.cat(logits, 1), dim=1)
+        s1 = s2 = pool = None
+        for t0 in range(0, T, tc):
+            t1 = min(t0 + tc, T)
+            e = x_tokens[t0 * HW:t1 * HW].view(1, t1 - t0, H, W, self.dim).float()
+            wc = w[:, t0:t1]
+            p = (wc[..., None] * e.view(1, t1 - t0, H, W, self.heads, self.dim // self.heads)).sum(1).flatten(-2)
+            a, b = e.sum(1), (e * e).sum(1)
+            s1, s2, pool = (a, b, p) if s1 is None else (s1 + a, s2 + b, pool + p)
+        mean = s1 / T
+        rms = (s2 / T - mean * mean).clamp_min(0).add(1e-6).sqrt()
+        feat = torch.cat([mean, rms, pool], dim=-1)
+        a = self.proj(feat.to(self.proj.weight.dtype)).permute(0, 3, 1, 2)
+        for conv, norm in zip(self.convs, self.norms):
+            c = conv(a.to(conv.weight.dtype))
+            n = F.group_norm(c.float(), norm.num_groups, norm.weight.float(), norm.bias.float(), norm.eps).to(a.dtype)
+            a = a + F.silu(n)
+        return a[0].permute(1, 2, 0).reshape(HW, -1)
+
+
+class _CrispTemporalMix(nn.Module):
+    def __init__(self, C):
+        super().__init__()
+        self.mix = nn.Conv2d(3 * C, C, 1)
+
+    def forward(self, x, state=None):
+        prev = state if state is not None else x[:1].expand(2, -1, -1, -1)
+        xp = torch.cat([prev.to(x.dtype), x], 0)
+        y = self.mix(torch.cat([xp[:-2], xp[1:-1], xp[2:]], 1).to(self.mix.weight.dtype))
+        return y, xp[-2:].detach()
+
+
+class _CrispDWTemporal(nn.Module):
+    def __init__(self, C):
+        super().__init__()
+        self.w = nn.Parameter(torch.zeros(3, C, 1, 1))
+
+    def forward(self, x, state=None):
+        prev = state if state is not None else x[:1].expand(2, -1, -1, -1)
+        xp = torch.cat([prev.to(x.dtype), x], 0)
+        w = self.w.to(x.dtype)
+        y = xp[2:] * w[2]
+        y = y.addcmul_(xp[1:-1], w[1]).addcmul_(xp[:-2], w[0])
+        return y, xp[-2:].detach()
+
+
+class _CrispDenseResBlock(nn.Module):
+    def __init__(self, C, groups, dilation=1):
+        super().__init__()
+        self.conv = nn.Conv2d(C, C, 3, padding=dilation, dilation=dilation)
+        self.tconv = _CrispTemporalMix(C)
+        self.norm = nn.GroupNorm(groups, C)
+
+    def forward(self, x, state=None):
+        y, st = self.tconv(self.conv(x.to(self.conv.weight.dtype)), state)
+        n = F.group_norm(y.float(), self.norm.num_groups, self.norm.weight.float(), self.norm.bias.float(), self.norm.eps).to(x.dtype)
+        return x + F.silu(n), st
+
+
+class _CrispDWResBlock(nn.Module):
+    def __init__(self, C, expand=2):
+        super().__init__()
+        self.dw = nn.Conv2d(C, C, 3, padding=1, groups=C)
+        self.tdw = _CrispDWTemporal(C)
+        self.pw1 = nn.Conv2d(C, C * expand, 1)
+        self.pw2 = nn.Conv2d(C * expand, C, 1)
+
+    def forward(self, x, state=None):
+        y, st = self.tdw(self.dw(x.to(self.dw.weight.dtype)), state)
+        h = self.pw2(F.silu(self.pw1(y.to(self.pw1.weight.dtype))))
+        return x + h.to(x.dtype), st
+
+
+class _CrispDetailHead(nn.Module):
+    def __init__(self, dim=2048, q_dil=(1, 1, 2, 4), f_depth=1):
+        super().__init__()
+        self.detail_in = nn.Linear(dim, 48 * 4 * 4 * 4)
+        self.rgb_q_proj = nn.Conv2d(3, 48, 1)
+        self.q_blocks = nn.ModuleList([_CrispDenseResBlock(48, 16, d) for d in q_dil])
+        self.up_h = nn.Conv2d(48, 96, 1)
+        self.rgb_h_proj = nn.Conv2d(3, 24, 1)
+        self.h_blocks = nn.ModuleList([_CrispDenseResBlock(24, 8) for _ in range(2)])
+        self.up_f = nn.Conv2d(24, 64, 1)
+        self.rgb_f_proj = nn.Conv2d(3, 16, 1)
+        self.f_blocks = nn.ModuleList([_CrispDWResBlock(16) for _ in range(f_depth)])
+        self.out_conv = nn.Conv2d(16, 3, 3, padding=1)
+
+    def forward(self, q, rgb, state=None, max_frames=3):
+        if max_frames and q.shape[0] > max_frames:
+            outs = []
+            for f in range(0, q.shape[0], max_frames):
+                o, state = self.forward(q[f:f + max_frames], rgb[f:f + max_frames], state, max_frames=0)
+                outs.append(o)
+            return torch.cat(outs, 0), state
+        st_in, st = state or {}, {}
+        x = q + self.rgb_q_proj(F.avg_pool2d(rgb, 4).to(self.rgb_q_proj.weight.dtype))
+        for i, b in enumerate(self.q_blocks):
+            x, st[f"q{i}"] = b(x, st_in.get(f"q{i}"))
+        x = F.pixel_shuffle(self.up_h(x.to(self.up_h.weight.dtype)), 2) + self.rgb_h_proj(F.avg_pool2d(rgb, 2).to(self.rgb_h_proj.weight.dtype))
+        for i, b in enumerate(self.h_blocks):
+            x, st[f"h{i}"] = b(x, st_in.get(f"h{i}"))
+        x = F.pixel_shuffle(self.up_f(x.to(self.up_f.weight.dtype)), 2) + self.rgb_f_proj(rgb.to(self.rgb_f_proj.weight.dtype))
+        for i, b in enumerate(self.f_blocks):
+            x, st[f"f{i}"] = b(x, st_in.get(f"f{i}"))
+        return self.out_conv(x.to(self.out_conv.weight.dtype)), st
+
+
+class MiniMaxH3CrispDecoder3d(MiniMaxH3SolDecoder3d):
+    """CrispVAE: Sol-H3-VAE's 24-layer fused decoder + clip-wide ContentAnchor2D (2 taps) + causal DetailHead."""
+
+    def __init__(self, num_layers=24, tap_at=20, anchor_ch=512, q_dil=(1, 1, 2, 4), f_depth=1, use_anchor=True, use_detail=True, **kwargs):
+        super().__init__(num_layers=num_layers, **kwargs)
+        self.tap_at, self.use_anchor, self.use_detail = tap_at, use_anchor, use_detail
+        self.detail_frames = 3
+        if use_anchor:
+            self.anchor = _CrispContentAnchor2D(self.dim, anchor_ch)
+            self.tap_gate = nn.ModuleList([nn.Linear(self.dim + anchor_ch, anchor_ch) for _ in range(2)])
+            self.tap_up = nn.ModuleList([nn.Linear(anchor_ch, self.dim) for _ in range(2)])
+        if use_detail:
+            self.detail = _CrispDetailHead(self.dim, tuple(q_dil), f_depth)
+
+    def _tap_rows(self, x_rows, HW, anchor_hw, idx):
+        gate_layer, up_layer = self.tap_gate[idx], self.tap_up[idx]
+        w_dtype = gate_layer.weight.dtype
+        a = anchor_hw.to(w_dtype)
+        for offset in range(0, x_rows.shape[0], HW):
+            h = x_rows[offset:offset + HW]
+            g = torch.sigmoid(gate_layer(torch.cat([h.to(w_dtype), a], -1)))
+            x_rows[offset:offset + HW] = h + up_layer(g * a).to(h.dtype)
+
+    def _emit(self, x, lo, hi, state):
+        p, pt, H, W, HW = self.patch_size, self.patch_size_t, state.H, state.W, state.HW
+        if self.use_anchor and state.anchor_hw is not None:
+            self._tap_rows(x, HW, state.anchor_hw, 1)
+        for i in range(hi - lo):
+            u = F.layer_norm(x[i * HW:(i + 1) * HW].float(), (self.dim,), self.norm_out.weight.float(), self.norm_out.bias.float(), self.norm_out.eps)
+            base = self.proj_out(u.to(self.proj_out.weight.dtype)).view(1, H, W, self.out_channels, pt, p, p)
+            base = base.permute(0, 3, 4, 1, 5, 2, 6).reshape(self.out_channels, pt, H * p, W * p)
+            trim = (lo + i) % BLOCK == 0
+            if trim:
+                base = base[:, FRAMES_TO_TRIM:]
+            base_f = base.transpose(0, 1).contiguous()
+            if self.use_detail:
+                q = self.detail.detail_in(u.to(self.detail.detail_in.weight.dtype)).view(1, H, W, 48, 4, 4, 4)
+                q = q.permute(0, 3, 4, 1, 5, 2, 6).reshape(48, 4, H * 4, W * 4)
+                if trim:
+                    q = q[:, FRAMES_TO_TRIM:]
+                q_f = q.transpose(0, 1).contiguous()
+                delta, state.detail_state = self.detail(q_f, base_f.to(q_f.dtype), state.detail_state, max_frames=self.detail_frames)
+                base_f = base_f + delta.to(base_f.dtype)
+                del q, q_f, delta
+            del u, base
+            state.emit(base_f.transpose(0, 1)[None], 0, True)
+            del base_f
+
+    def forward(self, z, emit):
+        state = _State(self, z, emit)
+        tokens = z[0].permute(1, 2, 3, 0).reshape(state.N, -1)
+        for start in range(0, state.N, CHUNK_ROWS):
+            state.x[start:min(start + CHUNK_ROWS, state.N)] = self.x_embedder(tokens[start:start + CHUNK_ROWS].to(self.x_embedder.weight.dtype))
+        del tokens
+        state.x[state.N:] = torch.cat([self.register_tokens[0].to(state.dtype), state.x.new_zeros(1, self.dim)]).repeat(state.nb, 1)
+        state.anchor_hw = self.anchor.from_tokens(state.x[:state.N], state.T, state.H, state.W) if self.use_anchor else None
+        state.detail_state = None
+        for layer, block in enumerate(self.transformer_blocks):
+            if layer == self.tap_at and state.anchor_hw is not None:
+                self._tap_rows(state.x[:state.N], state.HW, state.anchor_hw, 0)
+            block(state, layer)
+        state.anchor_hw = state.detail_state = None
