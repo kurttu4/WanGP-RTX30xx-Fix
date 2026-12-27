@@ -24,7 +24,7 @@ from shared.image_vae import tiling
 from shared.utils.phase_progress import PhaseProgress, vae_encoding_progress
 from shared.utils.utils import guide_to_float
 
-from .components.sol_decoder import BLOCK as SOL_BLOCK, MiniMaxH3SolDecoder3d
+from .components.sol_decoder import BLOCK as SOL_BLOCK, MiniMaxH3CrispDecoder3d, MiniMaxH3SolDecoder3d
 from .components.video_autoencoder import AutoencoderKLMiniMaxH3, get_linear_split_map as get_video_vae_linear_split_map, group_qkv_rows
 
 
@@ -52,10 +52,12 @@ IMAGE_DECODER = {"decoder_num_layers": 24, "decoder_num_attention_heads": 16, "d
 
 
 class MiniMaxH3VideoVAE(AutoencoderKLMiniMaxH3):
-    def __init__(self, upsampling=False, decoder_num_layers=36, single_frame=False, image_decoder=False, sol=False):
-        decoder = IMAGE_DECODER if image_decoder else {"decoder_num_layers": 1 if sol else decoder_num_layers, "decoder_patch_size_t": 1 if single_frame else None}
+    def __init__(self, upsampling=False, decoder_num_layers=36, single_frame=False, image_decoder=False, sol=False, crisp=False, crisp_cfg=None):
+        decoder = IMAGE_DECODER if image_decoder else {"decoder_num_layers": 1 if (sol or crisp) else decoder_num_layers, "decoder_patch_size_t": 1 if single_frame else None}
         super().__init__(out_channels=12 if upsampling else 3, **decoder, latents_mean=LATENTS_MEAN, latents_std=LATENTS_STD)
-        if sol:  # Sol-H3-VAE: the H3 encoder with a 24-layer decoder of whole frames
+        if crisp:  # CrispVAE: Sol-H3-VAE 24-layer decoder + ContentAnchor2D + causal DetailHead
+            self.decoder = MiniMaxH3CrispDecoder3d(**(crisp_cfg or {}))
+        elif sol:  # Sol-H3-VAE: the H3 encoder with a 24-layer decoder of whole frames
             self.decoder = MiniMaxH3SolDecoder3d()
         self.upsampling = upsampling
         self.register_buffer("_latents_mean", torch.tensor(LATENTS_MEAN, dtype=torch.float32, device="cpu"), persistent=upsampling)
