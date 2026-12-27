@@ -12,11 +12,18 @@ from .minimax_h3_handler import REF2VA_PRUNED_ARCHITECTURE, REPO_ID
 NAME = "TaoMate-RefVSR"
 METHOD = "taomaterefvsr"
 SCALES = (2.0, 3.0, 4.0)
-TEXT_CONFIG = "gguf_q4_k_m"
+TEXT_CONFIG = "distilled_4b"
 DEFAULT_PROMPT = ("Restore detail using the supplied pictures. Preserve the subject, lettering, textures, motion, "
                   "framing, lighting and timing of the original video.")
 UI = ("postprocessing", "late_postprocessing", "media_flow")
 HANDLER = H3WindowProcess("taomate_refvsr", METHOD, False, DEFAULT_PROMPT)
+
+
+def _preferred_model_type(wgp):
+    page_type = getattr(wgp, "transformer_type", None) or wgp.server_config.get("last_model_type")
+    if page_type and wgp.get_model_family(page_type) == "minimax_h3":
+        return page_type
+    return REF2VA_PRUNED_ARCHITECTURE
 
 
 def resizer_files():
@@ -152,6 +159,8 @@ class TaoMateRefVSR(SimpleScaleSuffixMixin):
         context = wgp.get_loaded_model_context()
         if context is not None and self.supports_loaded_model(spatial_upsampling, context):
             return True
+        if _preferred_model_type(wgp) != REF2VA_PRUNED_ARCHITECTURE:
+            return True
         definition = family_handler.resolve_runtime_model_def({**definition, **definition["system_configs"][TEXT_CONFIG]},
                                                               {"transformer_quantization": wgp.transformer_quantization})
         transformer = wgp.get_model_filename(base, wgp.transformer_quantization, wgp.transformer_dtype_policy, model_def=definition)
@@ -173,7 +182,8 @@ class TaoMateRefVSR(SimpleScaleSuffixMixin):
             self.runtime = PrivateRuntime(NAME)
         if self.runtime.model is None:
             self.download(process_files, spatial_upsampling=spatial_upsampling)
-            self.runtime.adopt(*wgp.load_models(REF2VA_PRUNED_ARCHITECTURE, override_profile=0, output_type="video", config_id=TEXT_CONFIG,
+            target_model = _preferred_model_type(wgp)
+            self.runtime.adopt(*wgp.load_models(target_model, override_profile=0, output_type="video", config_id=TEXT_CONFIG,
                                                 track_as_main=False, extension=True, disable_pinning=True, refvsr_postprocessing=True,
                                                 gen=resolve_download_gen()))
 
@@ -210,7 +220,7 @@ class TaoMateRefVSR(SimpleScaleSuffixMixin):
                                                                       audio_frame_offset, frames, frames, fps)
         context = loaded_model_context
         pipeline = context.model if context else self.runtime.model
-        model_type = context.base_model_type if context else REF2VA_PRUNED_ARCHITECTURE
+        model_type = context.base_model_type if context else wgp.get_base_model_type(_preferred_model_type(wgp))
         adapter = self._adapter_path(wgp)
         resizer = borrowed_resizer(context.offloadobj, init_pipe) if context else None
         callback = model_step_callback(pipeline, abort_callback, progress_callback, NAME, int(steps) * (4 if tiled else 1))
