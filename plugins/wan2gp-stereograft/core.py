@@ -373,25 +373,79 @@ def pixel_warp_video(
             shifted_flat = frame_flat[:, src_of_dest].clone()
             hole_hw = (~covered).reshape(H, W)
 
-            # Remove tiny 1px crack artifacts on smooth depth ramps by only treating real disocclusions
-            # or filling 1px cracks from immediate right background while keeping real holes in hole_hw.
-            # Dilate real holes (>1px wide) by 2px to clean anti-aliased depth boundary halos.
+            # Separate real disocclusion holes (>= 4px horizontal width, from depth jumps)
+            # from 1-3px horizontal surface-stretch cracks (on curved faces/arms/angled doors).
+            # 1D horizontal morphological opening: only gaps >= 4 consecutive pixels in a row survive.
             hole_f = hole_hw[None, None].float()
-            # Identify holes that are at least 2px wide (real disocclusions, not 1px ramp cracks)
-            wide_hole = F.avg_pool2d(hole_f, kernel_size=3, stride=1, padding=1) >= (2.0 / 9.0)
-            dilated_hole = F.max_pool2d(wide_hole.float(), kernel_size=5, stride=1, padding=2)[0, 0] > 0.5
-            # Don't dilate onto shifted foreground pixels that have higher disparity than their neighbors
-            disp_hw = disp_dest.reshape(H, W).float()
-            local_min_disp = -F.max_pool2d(-disp_hw[None, None], kernel_size=5, stride=1, padding=2)[0, 0]
-            is_bg_side = (disp_hw <= local_min_disp + 1.5) | hole_hw
-            clean_hole_hw = hole_hw | (dilated_hole & is_bg_side)
+            min_gap = min(4, max(2, int(round(max_disparity_px * 0.15))))
+            # Erode horizontally by min_gap (exact: pixel is 1 iff min_gap consecutive pixels are 1)
+            if W >= min_gap:
+                # Pad right by min_gap-1 with 0 so output width == W, then dilate back left by min_gap-1
+                eroded = F.avg_pool2d(
+                    F.pad(hole_f, (0, min_gap - 1, 0, 0), value=0.0),
+                    kernel_size=(1, min_gap),
+                    stride=1,
+                ) >= (1.0 - 1e-4)
+                real_hole_hw = (
+                    F.max_pool2d(
+                        F.pad(eroded.float(), (min_gap - 1, 0, 0, 0), value=0.0),
+                        kernel_size=(1, min_gap),
+                        stride=1,
+                    )[0, 0]
+                    > 0.5
+                )
+            else:
+                real_hole_hw = hole_hw
 
-            # Fill every hole pixel from the nearest covered background-level pixel in the same row
+            # Step A: Smoothly fill 1-3px expansion cracks (on curved skin, face, angled walls/doors)
+            # by linearly interpolating from their immediate left & right covered neighbors.
+            # These are NOT disocclusion holes and are NEVER sent to LTX for inpainting.
+            crack_hw = hole_hw & ~real_hole_hw
+            if bool(crack_hw.any()):
+                col_grid = torch.arange(W, dtype=torch.long).expand(H, W)
+                # Nearest covered pixel strictly to the left / right in the same row
+                cand_l = torch.where(covered.reshape(H, W), col_grid, torch.full_like(col_grid, -1))
+                near_l = torch.cummax(cand_l, dim=1).values
+                cand_r = torch.where(covered.reshape(H, W), col_grid, torch.full_like(col_grid, W))
+                near_r = torch.flip(torch.cummin(torch.flip(cand_r, dims=[1]), dim=1).values, dims=[1])
+
+                c_mask = crack_hw.reshape(n_pix)
+                nl = near_l.reshape(n_pix)[c_mask]
+                nr = near_r.reshape(n_pix)[c_mask]
+                rows_c = py[c_mask]
+                has_l = nl >= 0
+                has_r = nr < W
+                nl_safe = nl.clamp(0, W - 1)
+                nr_safe = nr.clamp(0, W - 1)
+                px_l = shifted_flat[:, rows_c * W + nl_safe].float()
+                px_r = shifted_flat[:, rows_c * W + nr_safe].float()
+                both = has_l & has_r
+                # Distance-weighted linear blend between left and right neighbor
+                x_c = px[c_mask].float()
+                span = (nr_safe - nl_safe).clamp(min=1).float()
+                w_r = ((x_c - nl_safe.float()) / span).clamp(0.0, 1.0)[None, :]
+                interp = torch.where(
+                    both[None, :],
+                    px_l * (1.0 - w_r) + px_r * w_r,
+                    torch.where(has_l[None, :], px_l, px_r),
+                )
+                shifted_flat[:, c_mask] = interp.round().clamp(0, 255).to(torch.uint8)
+
+            # Step B: Dilate ONLY real disocclusion holes by 2px on the background side
+            # to clean anti-aliased depth boundary halos, without touching foreground objects.
+            disp_hw = disp_dest.reshape(H, W).float()
+            if bool(real_hole_hw.any()):
+                dilated_real = F.max_pool2d(real_hole_hw[None, None].float(), kernel_size=5, stride=1, padding=2)[0, 0] > 0.5
+                local_min_disp = -F.max_pool2d(-disp_hw[None, None], kernel_size=5, stride=1, padding=2)[0, 0]
+                is_bg_side = (disp_hw <= local_min_disp + 1.5) | real_hole_hw
+                clean_hole_hw = real_hole_hw | (dilated_real & is_bg_side)
+            else:
+                clean_hole_hw = real_hole_hw
+
+            # Step C: Fill real disocclusion holes from nearest covered background pixel in the same row
             if bool(clean_hole_hw.any()):
-                # A covered pixel is a safe background donor if it is not a hole and not high-disparity foreground
                 fg_thresh = max(2.0, float(max_disparity_px) * 0.45)
                 bg_valid_hw = (~clean_hole_hw) & (disp_hw < fg_thresh)
-                # For rows where everything is foreground (e.g. close floor), fall back to any non-hole pixel
                 row_has_bg = bg_valid_hw.any(dim=1, keepdim=True)
                 bg_valid_hw = torch.where(row_has_bg, bg_valid_hw, ~clean_hole_hw)
                 nb_col = _nearest_background_col(bg_valid_hw)
