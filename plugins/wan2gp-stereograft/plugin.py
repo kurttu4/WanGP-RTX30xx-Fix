@@ -89,41 +89,56 @@ def _register_spatial_processor() -> None:
         print(f"[StereoGraft] Failed to register spatial postprocessor: {exc}")
 
 
+def _patch_media_flow_pair(catalog, system_handlers) -> bool:
+    from .process_handler import HANDLER
+
+    orig_get = system_handlers.get_system_handler
+    if not getattr(orig_get, "_stereograft_wrapped", False):
+        def _wrapped_get_system_handler(name: str | None):
+            if str(name or "").strip().lower() == "stereograft":
+                return HANDLER
+            return orig_get(name)
+
+        _wrapped_get_system_handler._stereograft_wrapped = True
+        system_handlers.get_system_handler = _wrapped_get_system_handler
+
+    plugin_dir = Path(__file__).resolve().parent
+    for preset_name, raw_settings in PRESET_SPECS:
+        if preset_name not in catalog.PROCESS_DEFINITIONS:
+            catalog.PROCESS_DEFINITIONS[preset_name] = {
+                "settings": dict(raw_settings),
+                "path": str(plugin_dir / f"{preset_name}.json"),
+                "media_kind": "video",
+                "info": dict(raw_settings.get("process", {})),
+            }
+    return True
+
+
 def _hook_media_flow() -> None:
     global _HOOKED_MEDIA_FLOW
     if _HOOKED_MEDIA_FLOW:
         return
-    try:
-        from plugins.media_flow import process_catalog as catalog
-        from plugins.media_flow import system_handlers
-        from .process_handler import HANDLER
+    import importlib
 
-        # 1. Wrap system_handlers.get_system_handler without modifying media_flow source
-        orig_get = system_handlers.get_system_handler
-        if not getattr(orig_get, "_stereograft_wrapped", False):
-            def _wrapped_get_system_handler(name: str | None):
-                if str(name or "").strip().lower() == "stereograft":
-                    return HANDLER
-                return orig_get(name)
+    patched_any = False
+    # Wan2GP imports plugins with plugins/ on sys.path (module name "media_flow"),
+    # while external scripts may import "plugins.media_flow". Patch whichever is active.
+    for prefix in ("media_flow", "plugins.media_flow"):
+        try:
+            if prefix == "plugins.media_flow" and "plugins.media_flow.process_catalog" not in sys.modules and patched_any:
+                continue
+            catalog = importlib.import_module(f"{prefix}.process_catalog")
+            system_handlers = importlib.import_module(f"{prefix}.system_handlers")
+            if _patch_media_flow_pair(catalog, system_handlers):
+                patched_any = True
+        except Exception:
+            continue
 
-            _wrapped_get_system_handler._stereograft_wrapped = True
-            system_handlers.get_system_handler = _wrapped_get_system_handler
-
-        # 2. Inject StereoGraft presets into Media Flow's PROCESS_DEFINITIONS catalog
-        plugin_dir = Path(__file__).resolve().parent
-        for preset_name, raw_settings in PRESET_SPECS:
-            if preset_name not in catalog.PROCESS_DEFINITIONS:
-                catalog.PROCESS_DEFINITIONS[preset_name] = {
-                    "settings": dict(raw_settings),
-                    "path": str(plugin_dir / f"{preset_name}.json"),
-                    "media_kind": "video",
-                    "info": dict(raw_settings.get("process", {})),
-                }
-
+    if patched_any:
         _HOOKED_MEDIA_FLOW = True
         print("[StereoGraft] Hooked into Media Flow (2 presets registered, 0 core files modified).")
-    except Exception as exc:
-        print(f"[StereoGraft] Failed to hook into Media Flow: {exc}")
+    else:
+        print("[StereoGraft] Media Flow not loaded yet; will retry in post_ui_setup.")
 
 
 class StereoGraftPlugin(WAN2GPPlugin):
