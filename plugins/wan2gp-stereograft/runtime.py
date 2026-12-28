@@ -17,7 +17,21 @@ from shared.utils import offload_registry
 from shared.utils.phase_progress import control_video_encoding
 
 from .core import branch as donor_branch
-from .core import build_v2s_schedule, clip_depth_range, compose_stereo, disparity_cells, hole_mask, normalize_depth, pad_right, shift_cells
+from .core import (
+    HOLE_SEED_OFFSET,
+    REFRESH_SEED_STRIDE,
+    build_v2s_schedule,
+    clip_depth_range,
+    compose_stereo,
+    composite_inpainted_holes,
+    disparity_cells,
+    hole_mask,
+    normalize_depth,
+    pad_right,
+    pixel_holes_to_latent,
+    pixel_warp_video,
+    shift_cells,
+)
 from .core import refresh as donor_refresh
 from .depth import estimate_inverse_depth
 
@@ -73,6 +87,50 @@ def crossfade_frames(previous: torch.Tensor, current: torch.Tensor) -> torch.Ten
         .view(1, -1, 1, 1)
     )
     return previous.float().lerp_(current.float(), weights).round_().to(previous.dtype)
+
+
+def _build_debug_pixel_warp_cfhw(
+    warped_cfhw: torch.Tensor,
+    depths: list[np.ndarray],
+    holes_fhw: torch.Tensor,
+    orig_frames: int,
+    orig_h: int,
+    orig_w: int,
+) -> torch.Tensor:
+    """Build 2-panel debug video (3, F, orig_h, orig_w*2) uint8 for 1x1 pixel-accurate mode:
+    Left: grayscale depth map.
+    Right: 1x1 pixel-warped video with exact 1x1 pixel red tint on disocclusion holes.
+    """
+    with torch.device("cpu"):
+        lo, hi = clip_depth_range(depths)
+        n_out = min(orig_frames, len(depths), int(warped_cfhw.shape[1]))
+        d_frames = [(normalize_depth(depths[i], lo, hi) * 255.0).round().clip(0, 255).astype(np.uint8) for i in range(n_out)]
+        depth_t = torch.from_numpy(np.stack(d_frames, axis=0)).unsqueeze(1).repeat(1, 3, 1, 1)
+        if depth_t.shape[-2:] != (orig_h, orig_w):
+            depth_t = (
+                F.interpolate(depth_t.float(), size=(orig_h, orig_w), mode="bilinear", align_corners=False)
+                .round()
+                .clamp(0, 255)
+                .to(torch.uint8)
+            )
+        depth_cfhw = depth_t.permute(1, 0, 2, 3).contiguous()
+
+        vis = warped_cfhw[:, :n_out].cpu().float().clone()
+        hm = holes_fhw[:n_out].cpu()  # (F, H, W)
+        if bool(hm.any()):
+            vis[0][hm] = vis[0][hm] * 0.45 + 255.0 * 0.55
+            vis[1][hm] = vis[1][hm] * 0.45
+            vis[2][hm] = vis[2][hm] * 0.45
+        vis_t = vis.round().clamp(0, 255).to(torch.uint8).permute(1, 0, 2, 3)  # (F, 3, H, W)
+        if vis_t.shape[-2:] != (orig_h, orig_w):
+            vis_t = (
+                F.interpolate(vis_t.float(), size=(orig_h, orig_w), mode="bilinear", align_corners=False)
+                .round()
+                .clamp(0, 255)
+                .to(torch.uint8)
+            )
+        vis_cfhw = vis_t.permute(1, 0, 2, 3).contiguous()
+        return torch.cat((depth_cfhw, vis_cfhw), dim=3).contiguous()
 
 
 def _build_debug_depth_and_warp_cfhw(
@@ -291,6 +349,7 @@ class StereoGraftRuntime:
         depth_mode: str,
         save_depth_video: bool,
         soft_seam_blend: bool,
+        pixel_accurate_warp: bool,
         vae_tile_size,
         window_label: str,
         abort_callback=None,
@@ -354,7 +413,14 @@ class StereoGraftRuntime:
         if callable(abort_callback) and abort_callback():
             return None
 
-        # 2. Encode prompt via Wan2GP's cached Gemma text encoder
+        # 2. If Pixel-Accurate 1x1 mode is active, warp in 1x1 pixel space before VAE encoding
+        warped_work_cfhw = None
+        holes_fhw = None
+        if pixel_accurate_warp:
+            _report(progress_callback, f"{prefix}1x1 pixel depth warping")
+            warped_work_cfhw, holes_fhw = pixel_warp_video(work_cfhw, depths, float(max_disparity))
+
+        # 3. Encode prompt via Wan2GP's cached Gemma text encoder
         _report(progress_callback, f"{prefix}Encoding prompt")
         clean_prompt = str(prompt or "").strip() or "a natural video scene, sharp focus, realistic motion"
         text_encoder = pipeline._get_model("text_encoder")
@@ -372,9 +438,10 @@ class StereoGraftRuntime:
         if callable(abort_callback) and abort_callback():
             return None
 
-        # 3. VAE encode the left view
-        _report(progress_callback, f"{prefix}VAE encoding left view")
-        source_f = work_cfhw.to(dtype=torch.float32).div_(127.5).sub_(1.0).unsqueeze(0).to(device=device, dtype=dtype)
+        # 4. VAE encode (warped right init in pixel-accurate mode, or left view in latent-block mode)
+        _report(progress_callback, f"{prefix}VAE encoding {'warped view' if pixel_accurate_warp else 'left view'}")
+        encode_src = warped_work_cfhw if pixel_accurate_warp else work_cfhw
+        source_f = encode_src.to(dtype=torch.float32).div_(127.5).sub_(1.0).unsqueeze(0).to(device=device, dtype=dtype)
         tiling_config = _build_tiling_config(vae_tile_size, fps, self.model.vae.tile_latents)
         video_encoder = pipeline._get_model("video_encoder")
         with control_video_encoding():
@@ -384,14 +451,30 @@ class StereoGraftRuntime:
         if callable(abort_callback) and abort_callback():
             return None
 
-        # 4. Disparity grid on latent cells
+        # 5. Disparity / hole masks on latent grid (+ optional debug preview)
         _, _, f_lat, h_lat, w_lat = x0_5d.shape
-        disp = disparity_cells(depths, (f_lat, h_lat, w_lat), work_w, float(max_disparity))
-        depth_cfhw = (
-            _build_debug_depth_and_warp_cfhw(work_cfhw, depths, disp, int(padding), orig_frames, orig_h, orig_w)
-            if save_depth_video
-            else None
-        )
+        if pixel_accurate_warp:
+            disp = None
+            hole_lat = pixel_holes_to_latent(holes_fhw, (f_lat, h_lat, w_lat)).to(device)
+            pad_lat = (
+                (F.max_pool2d(hole_lat.float().unsqueeze(1), kernel_size=3, stride=1, padding=1)[:, 0] > 0.5) & ~hole_lat
+                if soft_seam_blend
+                else torch.zeros_like(hole_lat)
+            )
+            depth_cfhw = (
+                _build_debug_pixel_warp_cfhw(warped_work_cfhw, depths, holes_fhw, orig_frames, orig_h, orig_w)
+                if save_depth_video
+                else None
+            )
+        else:
+            hole_lat = None
+            pad_lat = None
+            disp = disparity_cells(depths, (f_lat, h_lat, w_lat), work_w, float(max_disparity))
+            depth_cfhw = (
+                _build_debug_depth_and_warp_cfhw(work_cfhw, depths, disp, int(padding), orig_frames, orig_h, orig_w)
+                if save_depth_video
+                else None
+            )
         del depths
 
         # 5. Prepare LTX-2 patchifier, VideoLatentTools, sigmas, schedule
@@ -472,16 +555,23 @@ class StereoGraftRuntime:
                 left_states_cpu[r0] = patchifier.unpatchify(x_prev, output_shape=video_latent_shape).detach().cpu()
 
         # 7. Branch right view at r0 and denoise with donor-chain refreshes
-
         sigma_r0 = float(sigmas[r0 + 1])
-        r_latent_5d = donor_branch(
-            left_states_cpu[r0].to(device),
-            x0_5d,
-            disp,
-            sigma=sigma_r0,
-            seed=int(seed),
-            out_dtype=torch.float32,
-        )
+        if pixel_accurate_warp:
+            r_latent_5d = left_states_cpu[r0].to(device).to(torch.float32).clone()
+            n_h = int(hole_lat.sum())
+            if n_h > 0:
+                gen_b = torch.Generator(device=device).manual_seed(int(seed) + 1337)
+                eps_b = torch.randn(r_latent_5d.shape[1], n_h, device=device, dtype=torch.float32, generator=gen_b)
+                r_latent_5d[0][:, hole_lat] = (1.0 - sigma_r0) * x0_5d[0][:, hole_lat] + sigma_r0 * eps_b
+        else:
+            r_latent_5d = donor_branch(
+                left_states_cpu[r0].to(device),
+                x0_5d,
+                disp,
+                sigma=sigma_r0,
+                seed=int(seed),
+                out_dtype=torch.float32,
+            )
         r_tokens = patchifier.patchify(r_latent_5d).to(device=device, dtype=torch.float32)
         del r_latent_5d
 
@@ -501,17 +591,37 @@ class StereoGraftRuntime:
 
             if j in refresh_steps and j in left_states_cpu:
                 right_x0_5d = patchifier.unpatchify(right_x0_tokens, output_shape=video_latent_shape)
-                refreshed_5d, _ = donor_refresh(
-                    left_states_cpu[j].to(device),
-                    right_x0_5d,
-                    disp,
-                    sigma=sigma_next,
-                    seed=int(seed),
-                    k=refresh_ordinal,
-                    padding=int(padding),
-                    out_dtype=torch.float32,
-                    soft_blend=soft_seam_blend,
-                )
+                if pixel_accurate_warp:
+                    refreshed_5d = left_states_cpu[j].to(device).to(torch.float32).clone()
+                    n_h = int(hole_lat.sum())
+                    if n_h > 0:
+                        gen_r = torch.Generator(device=device).manual_seed(
+                            int(seed) + HOLE_SEED_OFFSET + REFRESH_SEED_STRIDE * refresh_ordinal
+                        )
+                        eps_r = torch.randn(refreshed_5d.shape[1], n_h, device=device, dtype=torch.float32, generator=gen_r)
+                        refreshed_5d[0][:, hole_lat] = (
+                            (1.0 - sigma_next) * right_x0_5d[0][:, hole_lat] + sigma_next * eps_r
+                        )
+                    if soft_seam_blend and pad_lat is not None and bool(pad_lat.any()):
+                        n_p = int(pad_lat.sum())
+                        gen_p = torch.Generator(device=device).manual_seed(
+                            int(seed) + HOLE_SEED_OFFSET + 99991 + REFRESH_SEED_STRIDE * refresh_ordinal
+                        )
+                        eps_p = torch.randn(refreshed_5d.shape[1], n_p, device=device, dtype=torch.float32, generator=gen_p)
+                        donor_p = (1.0 - sigma_next) * right_x0_5d[0][:, pad_lat] + sigma_next * eps_p
+                        refreshed_5d[0][:, pad_lat] = 0.5 * refreshed_5d[0][:, pad_lat] + 0.5 * donor_p
+                else:
+                    refreshed_5d, _ = donor_refresh(
+                        left_states_cpu[j].to(device),
+                        right_x0_5d,
+                        disp,
+                        sigma=sigma_next,
+                        seed=int(seed),
+                        k=refresh_ordinal,
+                        padding=int(padding),
+                        out_dtype=torch.float32,
+                        soft_blend=soft_seam_blend,
+                    )
                 r_tokens = patchifier.patchify(refreshed_5d).to(device=device, dtype=torch.float32)
                 refresh_ordinal += 1
                 del right_x0_5d, refreshed_5d
@@ -544,6 +654,13 @@ class StereoGraftRuntime:
 
         # decoded is (F, H, W, 3) uint8
         right_cfhw = decoded[:orig_frames].permute(3, 0, 1, 2).contiguous()
+        if pixel_accurate_warp and warped_work_cfhw is not None and holes_fhw is not None:
+            right_cfhw = composite_inpainted_holes(
+                warped_work_cfhw[:, :orig_frames],
+                right_cfhw.cpu(),
+                holes_fhw[:orig_frames],
+                feather_px=5 if soft_seam_blend else 3,
+            )
         if right_cfhw.shape[-2:] != (orig_h, orig_w):
             right_cfhw = (
                 F.interpolate(
@@ -579,6 +696,7 @@ class StereoGraftRuntime:
         window_overlap: int = WINDOW_OVERLAP_FRAMES,
         save_depth_video: bool = False,
         soft_seam_blend: bool = False,
+        pixel_accurate_warp: bool = True,
         frame_offset: int = 0,
         vae_config: int = 0,
         vae_tile_size=None,
@@ -624,6 +742,7 @@ class StereoGraftRuntime:
                 depth_mode=depth_mode,
                 save_depth_video=save_depth_video,
                 soft_seam_blend=soft_seam_blend,
+                pixel_accurate_warp=pixel_accurate_warp,
                 vae_tile_size=vae_tile_size,
                 window_label=win_label,
                 abort_callback=abort_callback,

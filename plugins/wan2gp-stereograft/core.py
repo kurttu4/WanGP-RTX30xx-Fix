@@ -316,6 +316,151 @@ def build_v2s_schedule(steps: int) -> list[int]:
     return sched
 
 
+@torch.no_grad()
+def pixel_warp_video(
+    video_cfhw: torch.Tensor,
+    depths: list[np.ndarray],
+    max_disparity_px: float,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Exact 1x1 pixel-space depth warp (forward z-buffer splat, near-wins) with clean background fill.
+
+    Returns:
+        warped_cfhw: (3, F, H, W) uint8 CPU tensor — 1x1 pixel-warped right view with background-filled holes.
+        holes_fhw: (F, H, W) bool CPU tensor — exact 1x1 pixel disocclusion mask (True = hole to inpaint).
+    """
+    with torch.device("cpu"):
+        _, F_dim, H, W = map(int, video_cfhw.shape)
+        n_pix = H * W
+        lo, hi = clip_depth_range(depths)
+        idx = torch.arange(n_pix, dtype=torch.long)
+        py = idx // W
+        px = idx % W
+
+        warped_out = torch.empty((3, F_dim, H, W), dtype=torch.uint8)
+        holes_out = torch.zeros((F_dim, H, W), dtype=torch.bool)
+
+        for f in range(F_dim):
+            d_map = depths[min(f, len(depths) - 1)]
+            n = normalize_depth(d_map, lo, hi)
+            if n.shape != (H, W):
+                n_t = F.interpolate(
+                    torch.from_numpy(n)[None, None], size=(H, W), mode="bilinear", align_corners=False
+                )[0, 0]
+            else:
+                n_t = torch.from_numpy(n)
+
+            w_hw = torch.round(n_t * float(max_disparity_px)).to(torch.long)
+            dx = -w_hw.reshape(n_pix)
+            fdx = px + dx
+            valid = (fdx >= 0) & (fdx < W)
+            fdest = py * W + fdx.clamp(0, W - 1)
+            e_src, e_dst = idx[valid], fdest[valid]
+
+            covered = torch.zeros(n_pix, dtype=torch.bool)
+            covered[e_dst] = True
+            key = dx[valid].abs() * n_pix + e_src
+            best = torch.full((n_pix,), -1, dtype=key.dtype)
+            best.scatter_reduce_(0, e_dst, key, reduce="amax", include_self=True)
+            win = key == best[e_dst]
+            src_of_dest = torch.zeros(n_pix, dtype=torch.long)
+            src_of_dest[e_dst[win]] = e_src[win]
+
+            # Record winning disparity at every destination pixel to detect background vs foreground
+            disp_dest = torch.zeros(n_pix, dtype=torch.long)
+            disp_dest[e_dst[win]] = dx[valid][win].abs()
+
+            frame_flat = video_cfhw[:, f].cpu().reshape(3, n_pix)
+            shifted_flat = frame_flat[:, src_of_dest].clone()
+            hole_hw = (~covered).reshape(H, W)
+
+            # Remove tiny 1px crack artifacts on smooth depth ramps by only treating real disocclusions
+            # or filling 1px cracks from immediate right background while keeping real holes in hole_hw.
+            # Dilate real holes (>1px wide) by 2px to clean anti-aliased depth boundary halos.
+            hole_f = hole_hw[None, None].float()
+            # Identify holes that are at least 2px wide (real disocclusions, not 1px ramp cracks)
+            wide_hole = F.avg_pool2d(hole_f, kernel_size=3, stride=1, padding=1) >= (2.0 / 9.0)
+            dilated_hole = F.max_pool2d(wide_hole.float(), kernel_size=5, stride=1, padding=2)[0, 0] > 0.5
+            # Don't dilate onto shifted foreground pixels that have higher disparity than their neighbors
+            disp_hw = disp_dest.reshape(H, W).float()
+            local_min_disp = -F.max_pool2d(-disp_hw[None, None], kernel_size=5, stride=1, padding=2)[0, 0]
+            is_bg_side = (disp_hw <= local_min_disp + 1.5) | hole_hw
+            clean_hole_hw = hole_hw | (dilated_hole & is_bg_side)
+
+            # Fill every hole pixel from the nearest covered background-level pixel in the same row
+            if bool(clean_hole_hw.any()):
+                # A covered pixel is a safe background donor if it is not a hole and not high-disparity foreground
+                fg_thresh = max(2.0, float(max_disparity_px) * 0.45)
+                bg_valid_hw = (~clean_hole_hw) & (disp_hw < fg_thresh)
+                # For rows where everything is foreground (e.g. close floor), fall back to any non-hole pixel
+                row_has_bg = bg_valid_hw.any(dim=1, keepdim=True)
+                bg_valid_hw = torch.where(row_has_bg, bg_valid_hw, ~clean_hole_hw)
+                nb_col = _nearest_background_col(bg_valid_hw)
+                nb_flat = py * W + nb_col.reshape(n_pix).clamp(max=W - 1)
+                hole_1d = clean_hole_hw.reshape(n_pix)
+                has_nb = (nb_col.reshape(n_pix) < W) & hole_1d
+                if bool(has_nb.any()):
+                    shifted_flat[:, has_nb] = shifted_flat[:, nb_flat[has_nb]]
+
+            warped_out[:, f] = shifted_flat.reshape(3, H, W)
+            holes_out[f] = clean_hole_hw
+
+        return warped_out, holes_out
+
+
+@torch.no_grad()
+def pixel_holes_to_latent(holes_fhw: torch.Tensor, latent_grid: tuple[int, int, int]) -> torch.Tensor:
+    """Downsample 1x1 pixel hole mask (F, H, W) bool to LTX latent grid (F_lat, H_lat, W_lat) bool."""
+    with torch.device("cpu"):
+        f_lat, h_lat, w_lat = (int(v) for v in latent_grid)
+        n_pix = int(holes_fhw.shape[0])
+        out = torch.zeros((f_lat, h_lat, w_lat), dtype=torch.bool)
+        for fl in range(f_lat):
+            if f_lat <= 1 or n_pix <= 1:
+                idx_range = [0]
+            else:
+                c = fl / (f_lat - 1) * (n_pix - 1)
+                half_bin = max(0.5, 0.5 * (n_pix - 1) / (f_lat - 1))
+                start_i = max(0, int(round(c - half_bin)))
+                end_i = min(n_pix - 1, int(round(c + half_bin)))
+                idx_range = list(range(start_i, end_i + 1))
+            bin_mask = holes_fhw[idx_range].any(dim=0)[None, None].float()
+            # Trigger latent inpaint cell if >= 4% of pixels in that 32x32 cell are holes
+            cell_frac = F.adaptive_avg_pool2d(bin_mask, output_size=(h_lat, w_lat))[0, 0]
+            out[fl] = cell_frac >= 0.04
+        return out
+
+
+@torch.no_grad()
+def composite_inpainted_holes(
+    warped_cfhw: torch.Tensor,
+    inpainted_cfhw: torch.Tensor,
+    holes_fhw: torch.Tensor,
+    feather_px: int = 5,
+) -> torch.Tensor:
+    """Blend LTX-inpainted pixels ONLY inside the feathered 1x1 pixel hole mask,
+    preserving razor-sharp 1x1 pixel-warped foreground & background everywhere else."""
+    with torch.device("cpu"):
+        w_f = warped_cfhw.float()
+        inp_f = inpainted_cfhw.float()
+        if inp_f.shape != w_f.shape:
+            inp_f = F.interpolate(
+                inp_f.permute(1, 0, 2, 3),
+                size=(w_f.shape[2], w_f.shape[3]),
+                mode="bilinear",
+                align_corners=False,
+            ).permute(1, 0, 2, 3)
+        # Dilate hole mask by 2px then apply two box blurs for a smooth feathered alpha
+        m = holes_fhw.float().unsqueeze(1)  # (F, 1, H, W)
+        m = F.max_pool2d(m, kernel_size=5, stride=1, padding=2)
+        k = max(3, int(feather_px) | 1)
+        pad = k // 2
+        m = F.avg_pool2d(m, kernel_size=k, stride=1, padding=pad)
+        m = F.avg_pool2d(m, kernel_size=k, stride=1, padding=pad)
+        alpha = m.clamp(0.0, 1.0).permute(1, 0, 2, 3)  # (1, F, H, W)
+        blended = w_f * (1.0 - alpha) + inp_f * alpha
+        return blended.round().clamp(0, 255).to(torch.uint8).contiguous()
+
+
 def compose_stereo(left: torch.Tensor, right: torch.Tensor, layout: str) -> torch.Tensor:
     """Combine left and right RGB tensors of shape (3, F, H, W) uint8 into the requested stereo layout."""
     layout = str(layout or "sbs_full").strip().lower()

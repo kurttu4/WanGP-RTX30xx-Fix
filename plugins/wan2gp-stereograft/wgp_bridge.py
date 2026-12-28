@@ -107,6 +107,7 @@ class StereoGraftBridge(SimpleScaleSuffixMixin):
             "window_overlap": WINDOW_OVERLAP_FRAMES,
             "save_depth_video": False,
             "soft_seam_blend": True,
+            "pixel_accurate_warp": True,
         }
 
     @classmethod
@@ -128,6 +129,7 @@ class StereoGraftBridge(SimpleScaleSuffixMixin):
             normalized["window_overlap"] = max(1, normalized["window_size"] - TEMPORAL_STRIDE)
         normalized["save_depth_video"] = bool(normalized.get("save_depth_video", False))
         normalized["soft_seam_blend"] = bool(normalized.get("soft_seam_blend", True))
+        normalized["pixel_accurate_warp"] = bool(normalized.get("pixel_accurate_warp", True))
         return normalized
 
     def config(self) -> dict[str, Any]:
@@ -157,16 +159,23 @@ class StereoGraftBridge(SimpleScaleSuffixMixin):
                     interactive=not lock_config,
                 )
             with gr.Row():
+                pixel_accurate_warp = gr.Checkbox(
+                    value=bool(config.get("pixel_accurate_warp", True)),
+                    label="Pixel-Accurate 1x1 Warp (Recommended)",
+                    info="Warps at exact 1x1 pixel precision using Depth Anything and uses LTX-2 only to inpaint disocclusion holes (eliminates 32x32 block seams, bent doorframes, and ghost elbows). Uncheck for classic 32x32 latent-block StereoGraft.",
+                    interactive=not lock_config,
+                )
+            with gr.Row():
                 save_depth_video = gr.Checkbox(
                     value=bool(config.get("save_depth_video", False)),
                     label="Save Processed Depth Video",
-                    info="Saves the 2-panel debug video (Depth Map | Shifted LTX Input + Holes) alongside outputs.",
+                    info="Saves the 2-panel debug video (Depth Map | Warped Input + Holes) alongside outputs.",
                     interactive=not lock_config,
                 )
                 soft_seam_blend = gr.Checkbox(
                     value=bool(config.get("soft_seam_blend", True)),
                     label="Soft Seam Blend (Feathering)",
-                    info="Blends background boundary cells 50/50 between left and right views on refresh steps to soften seams on walls and doorframes.",
+                    info="Feathers hole boundaries smoothly between warped pixels and LTX-2 inpainting.",
                     interactive=not lock_config,
                 )
 
@@ -178,6 +187,7 @@ class StereoGraftBridge(SimpleScaleSuffixMixin):
         return [
             ("window_size", window_size),
             ("window_overlap", window_overlap),
+            ("pixel_accurate_warp", pixel_accurate_warp),
             ("save_depth_video", save_depth_video),
             ("soft_seam_blend", soft_seam_blend),
         ]
@@ -318,6 +328,7 @@ class StereoGraftBridge(SimpleScaleSuffixMixin):
             window_overlap=int(cfg.get("window_overlap", WINDOW_OVERLAP_FRAMES)),
             save_depth_video=bool(cfg.get("save_depth_video", False)),
             soft_seam_blend=bool(cfg.get("soft_seam_blend", True)),
+            pixel_accurate_warp=bool(cfg.get("pixel_accurate_warp", True)),
             frame_offset=int(kwargs.get("frame_offset", 0) or 0),
             vae_config=int(vae_config or 0),
             vae_tile_size=vae_tile_size,
