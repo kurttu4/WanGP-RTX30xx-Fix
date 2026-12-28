@@ -10,6 +10,7 @@ from .runtime import DEFAULT_WINDOW_FRAMES, MODEL_TYPES, TEMPORAL_STRIDE, WINDOW
 
 class StereoGraftProcessHandler:
     system_handler = "stereograft"
+    method = "stereograft_ltx23"
     model_type = "__system_flashvsr"
     model_label = "WanGP System Video Postprocessing"
     target_control_label = "Stereo Engine"
