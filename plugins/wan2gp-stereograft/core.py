@@ -358,11 +358,11 @@ def pixel_warp_video(
                 b_avg = F.adaptive_avg_pool2d(t4, output_size=(gh, gw))
                 b_max = F.adaptive_max_pool2d(t4, output_size=(gh, gw))
                 b_blend = 0.65 * b_avg + 0.35 * b_max
+                # Keep block edges crisp (nearest) without quantizing disparity to block_size multiples:
+                # smooth surfaces step by only 1-3px (filtered as stretch cracks), while real depth jumps stay solid.
                 n_t = F.interpolate(b_blend, size=(H, W), mode="nearest")[0, 0]
-                # Quantize disparity to multiples of block_size so blocks stay solid without internal cracks
-                w_hw = torch.round((n_t * float(max_disparity_px)) / float(block_size)).to(torch.long) * block_size
-            else:
-                w_hw = torch.round(n_t * float(max_disparity_px)).to(torch.long)
+
+            w_hw = torch.round(n_t * float(max_disparity_px)).to(torch.long)
             dx = -w_hw.reshape(n_pix)
             fdx = px + dx
             valid = (fdx >= 0) & (fdx < W)
@@ -386,11 +386,11 @@ def pixel_warp_video(
             shifted_flat = frame_flat[:, src_of_dest].clone()
             hole_hw = (~covered).reshape(H, W)
 
-            # Separate real disocclusion holes (>= 4px horizontal width, from depth jumps)
-            # from 1-3px horizontal surface-stretch cracks (on curved faces/arms/angled doors).
-            # 1D horizontal morphological opening: only gaps >= 4 consecutive pixels in a row survive.
+            # Separate real disocclusion holes (depth jumps >= 25% of max_disparity, min 6px)
+            # from small surface-stretch cracks on curved skin/hair/angled walls.
+            # 1D horizontal morphological opening: only gaps >= min_gap consecutive pixels survive.
             hole_f = hole_hw[None, None].float()
-            min_gap = min(4, max(2, int(round(max_disparity_px * 0.15))))
+            min_gap = max(6, int(round(float(max_disparity_px) * 0.25)))
             # Erode horizontally by min_gap (exact: pixel is 1 iff min_gap consecutive pixels are 1)
             if W >= min_gap:
                 # Pad right by min_gap-1 with 0 so output width == W, then dilate back left by min_gap-1
