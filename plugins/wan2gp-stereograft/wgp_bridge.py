@@ -106,7 +106,7 @@ class StereoGraftBridge(SimpleScaleSuffixMixin):
             "window_size": DEFAULT_WINDOW_FRAMES,
             "window_overlap": WINDOW_OVERLAP_FRAMES,
             "save_depth_video": False,
-            "soft_seam_blend": False,
+            "soft_seam_blend": True,
         }
 
     @classmethod
@@ -127,7 +127,7 @@ class StereoGraftBridge(SimpleScaleSuffixMixin):
         if normalized["window_overlap"] >= normalized["window_size"]:
             normalized["window_overlap"] = max(1, normalized["window_size"] - TEMPORAL_STRIDE)
         normalized["save_depth_video"] = bool(normalized.get("save_depth_video", False))
-        normalized["soft_seam_blend"] = bool(normalized.get("soft_seam_blend", False))
+        normalized["soft_seam_blend"] = bool(normalized.get("soft_seam_blend", True))
         return normalized
 
     def config(self) -> dict[str, Any]:
@@ -164,7 +164,7 @@ class StereoGraftBridge(SimpleScaleSuffixMixin):
                     interactive=not lock_config,
                 )
                 soft_seam_blend = gr.Checkbox(
-                    value=bool(config.get("soft_seam_blend", False)),
+                    value=bool(config.get("soft_seam_blend", True)),
                     label="Soft Seam Blend (Feathering)",
                     info="Blends background boundary cells 50/50 between left and right views on refresh steps to soften seams on walls and doorframes.",
                     interactive=not lock_config,
@@ -317,7 +317,7 @@ class StereoGraftBridge(SimpleScaleSuffixMixin):
             window_size=int(cfg.get("window_size", DEFAULT_WINDOW_FRAMES)),
             window_overlap=int(cfg.get("window_overlap", WINDOW_OVERLAP_FRAMES)),
             save_depth_video=bool(cfg.get("save_depth_video", False)),
-            soft_seam_blend=bool(cfg.get("soft_seam_blend", False)),
+            soft_seam_blend=bool(cfg.get("soft_seam_blend", True)),
             frame_offset=int(kwargs.get("frame_offset", 0) or 0),
             vae_config=int(vae_config or 0),
             vae_tile_size=vae_tile_size,
