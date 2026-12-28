@@ -22,12 +22,19 @@ STEREO_LAYOUT_VALUES = {value for _, value in STEREO_LAYOUTS}
 
 
 def clip_depth_range(depths) -> tuple[float, float]:
-    """(z_min, z_max) over every frame of a clip (finite values only)."""
+    """Robust (z_min, z_max) over every frame of a clip using 2nd..95th percentiles.
+
+    Prevents a tiny bright floor/foreground corner from compressing the main subject down
+    to the 0.5 cell-rounding cliff (which splits subjects into jagged 32x32 blocks).
+    """
     d = np.concatenate([np.asarray(x, dtype=np.float32).ravel() for x in depths])
     d = d[np.isfinite(d)]
     if d.size == 0:
         return 0.0, 1.0
-    return float(d.min()), float(d.max())
+    lo, hi = np.percentile(d, [2.0, 95.0])
+    if hi <= lo + 1e-6:
+        lo, hi = float(d.min()), float(d.max())
+    return float(lo), float(hi)
 
 
 def normalize_depth(depth, lo: float, hi: float) -> np.ndarray:
@@ -43,22 +50,42 @@ def _frame_for_latent(fl: int, f_lat: int, n_pix: int) -> int:
 
 
 def disparity_cells(depths, latent_grid, image_width: int, max_disparity_px: float) -> torch.Tensor:
-    """Per-cell disparity (F, H, W) in latent cells from per-frame inverse depth maps."""
-    f_lat, h_lat, w_lat = (int(v) for v in latent_grid)
-    lo, hi = clip_depth_range(depths)
-    scale = float(image_width) / float(w_lat)
-    out = torch.zeros(f_lat, h_lat, w_lat, dtype=torch.float32)
-    for fl in range(f_lat):
-        n = normalize_depth(depths[_frame_for_latent(fl, f_lat, len(depths))], lo, hi)
-        disp_px = np.ascontiguousarray(n * float(max_disparity_px), dtype=np.float32)
-        grid = F.interpolate(
-            torch.from_numpy(disp_px)[None, None],
-            size=(h_lat, w_lat),
-            mode="bilinear",
-            align_corners=False,
-        )[0, 0]
-        out[fl] = grid / scale
-    return out
+    """Per-cell disparity (F, H, W) in latent cells from per-frame inverse depth maps.
+
+    Uses foreground-preserving max pooling across each 32x32 latent cell (and across the
+    8-frame temporal bin) so border cells of foreground objects shift WITH the object
+    instead of staying behind at w=0 and bleeding doubled edges into disocclusion holes.
+    """
+    with torch.device("cpu"):
+        f_lat, h_lat, w_lat = (int(v) for v in latent_grid)
+        lo, hi = clip_depth_range(depths)
+        scale = float(image_width) / float(w_lat)
+        n_pix = len(depths)
+        out = torch.zeros(f_lat, h_lat, w_lat, dtype=torch.float32)
+        for fl in range(f_lat):
+            # Gather the pixel frames belonging to this latent temporal bin
+            if f_lat <= 1 or n_pix <= 1:
+                idx_range = [0]
+            else:
+                c = fl / (f_lat - 1) * (n_pix - 1)
+                half_bin = max(0.5, 0.5 * (n_pix - 1) / (f_lat - 1))
+                start_i = max(0, int(round(c - half_bin)))
+                end_i = min(n_pix - 1, int(round(c + half_bin)))
+                idx_range = list(range(start_i, end_i + 1))
+
+            # Per-cell max pooling over each frame in the bin, then temporal quantile
+            # so moving foreground edges stay cleanly covered without leaving half-cut edges behind.
+            bin_grids = []
+            for pi in idx_range:
+                n = normalize_depth(depths[pi], lo, hi)
+                disp_px = np.ascontiguousarray(n * float(max_disparity_px), dtype=np.float32)
+                t = torch.from_numpy(disp_px)[None, None]
+                grid_max = F.adaptive_max_pool2d(t, output_size=(h_lat, w_lat))[0, 0]
+                bin_grids.append(grid_max)
+            stacked = torch.stack(bin_grids, dim=0)
+            grid = torch.quantile(stacked, 0.75, dim=0) if stacked.shape[0] > 1 else stacked[0]
+            out[fl] = grid / scale
+        return out
 
 
 def shift_cells(disp: torch.Tensor) -> torch.Tensor:
