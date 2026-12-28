@@ -37,15 +37,15 @@ class StereoGraftProcessHandler:
         return {"window_size": DEFAULT_WINDOW_FRAMES, "window_overlap": WINDOW_OVERLAP_FRAMES}
 
     @property
+    def max_chunk_frames(self) -> int:
+        return int(self.config().get("window_size", DEFAULT_WINDOW_FRAMES))
+
+    @property
     def overlap_frames(self) -> int:
         return int(self.config().get("window_overlap", WINDOW_OVERLAP_FRAMES))
 
     def get_overlap_frames(self, chunk_frames: int) -> int:
         return max(0, min(self.overlap_frames, int(chunk_frames) - 1))
-
-    def get_chunk_frames(self, selected_frame_count: int) -> int:
-        win = int(self.config().get("window_size", DEFAULT_WINDOW_FRAMES))
-        return max(self.minimum_requested_frames, min(win, int(selected_frame_count)))
 
     @staticmethod
     def normalize_target_control(value: str | None) -> str:
