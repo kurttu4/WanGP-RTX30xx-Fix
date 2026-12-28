@@ -17,7 +17,7 @@ from shared.utils import offload_registry
 from shared.utils.phase_progress import control_video_encoding
 
 from .core import branch as donor_branch
-from .core import build_v2s_schedule, clip_depth_range, compose_stereo, disparity_cells, normalize_depth
+from .core import build_v2s_schedule, clip_depth_range, compose_stereo, disparity_cells, hole_mask, normalize_depth, pad_right, shift_cells
 from .core import refresh as donor_refresh
 from .depth import estimate_inverse_depth
 
@@ -75,22 +75,104 @@ def crossfade_frames(previous: torch.Tensor, current: torch.Tensor) -> torch.Ten
     return previous.float().lerp_(current.float(), weights).round_().to(previous.dtype)
 
 
-def _depths_to_uint8_cfhw(depths: list[np.ndarray], orig_frames: int, orig_h: int, orig_w: int) -> torch.Tensor:
+def _build_debug_depth_and_warp_cfhw(
+    work_cfhw: torch.Tensor,
+    depths: list[np.ndarray],
+    disp: torch.Tensor,
+    padding: int,
+    orig_frames: int,
+    orig_h: int,
+    orig_w: int,
+) -> torch.Tensor:
+    """Build 2-panel debug video (3, F, orig_h, orig_w*2) uint8:
+    Left: normalized grayscale depth map.
+    Right: source video shifted by exact 32x32 LTX latent cells with hole fill,
+           tinted red on holes H and yellow on right boundary padding.
+    """
+    from .core import _destinations, _nearest_covered_to_the_right
+
+    # 1. Left panel: grayscale depth
     lo, hi = clip_depth_range(depths)
-    frames = []
-    for i in range(min(orig_frames, len(depths))):
-        n = normalize_depth(depths[i], lo, hi)
-        frames.append((n * 255.0).round().clip(0, 255).astype(np.uint8))
-    arr = np.stack(frames, axis=0)  # (F, H, W)
-    t = torch.from_numpy(arr).unsqueeze(1).repeat(1, 3, 1, 1)  # (F, 3, H, W)
-    if t.shape[-2:] != (orig_h, orig_w):
-        t = (
-            F.interpolate(t.float(), size=(orig_h, orig_w), mode="bilinear", align_corners=False)
+    n_out = min(orig_frames, len(depths), int(work_cfhw.shape[1]))
+    d_frames = [(normalize_depth(depths[i], lo, hi) * 255.0).round().clip(0, 255).astype(np.uint8) for i in range(n_out)]
+    depth_t = torch.from_numpy(np.stack(d_frames, axis=0)).unsqueeze(1).repeat(1, 3, 1, 1)  # (F, 3, H, W)
+    if depth_t.shape[-2:] != (orig_h, orig_w):
+        depth_t = (
+            F.interpolate(depth_t.float(), size=(orig_h, orig_w), mode="bilinear", align_corners=False)
             .round()
             .clamp(0, 255)
             .to(torch.uint8)
         )
-    return t.permute(1, 0, 2, 3).contiguous()  # (3, F, H, W)
+    depth_cfhw = depth_t.permute(1, 0, 2, 3).contiguous()
+
+    # 2. Right panel: exact 32x32 cell shift + background fill + hole/padding tint
+    f_lat, h_lat, w_lat = int(disp.shape[0]), int(disp.shape[1]), int(disp.shape[2])
+    work_h, work_w = int(work_cfhw.shape[2]), int(work_cfhw.shape[3])
+    cell_h, cell_w = work_h // h_lat, work_w // w_lat
+    w_cells = shift_cells(disp.cpu())
+    holes_all = hole_mask(disp.cpu())
+    pad_all = pad_right(holes_all, padding) if padding > 0 else torch.zeros_like(holes_all)
+
+    warped_frames = []
+    for p in range(n_out):
+        fl = 0 if n_out <= 1 else int(round(p / (n_out - 1) * (f_lat - 1)))
+        fl = max(0, min(f_lat - 1, fl))
+        w_hw = w_cells[fl]
+        n = h_lat * w_lat
+        idx, dx, valid, fdest = _destinations(w_hw)
+        e_src, e_dst = idx[valid], fdest[valid]
+        covered = torch.zeros(n, dtype=torch.bool)
+        covered[e_dst] = True
+        key = dx[valid].abs() * n + e_src
+        best = torch.full((n,), -1, dtype=key.dtype)
+        best.scatter_reduce_(0, e_dst, key, reduce="amax", include_self=True)
+        win = key == best[e_dst]
+        src_of_dest = torch.zeros(n, dtype=torch.long)
+        src_of_dest[e_dst[win]] = e_src[win]
+
+        # Rearrange frame (3, h_lat*cell_h, w_lat*cell_w) -> (3, cell_h, cell_w, n)
+        frame = work_cfhw[:, p].cpu()
+        blocks = frame.view(3, h_lat, cell_h, w_lat, cell_w).permute(0, 2, 4, 1, 3).reshape(3, cell_h, cell_w, n)
+        shifted = blocks[:, :, :, src_of_dest].clone()
+
+        hole_1d = ~covered
+        if bool(hole_1d.any()):
+            nb_col = _nearest_covered_to_the_right(hole_1d.reshape(h_lat, w_lat))
+            rows = idx // w_lat
+            nb_flat = rows * w_lat + nb_col.reshape(n).clamp(max=w_lat - 1)
+            has_nb = (nb_col.reshape(n) < w_lat) & hole_1d
+            edge = hole_1d & ~has_nb
+            if bool(has_nb.any()):
+                shifted[:, :, :, has_nb] = shifted[:, :, :, nb_flat[has_nb]]
+            if bool(edge.any()):
+                shifted[:, :, :, edge] = blocks[:, :, :, edge]
+
+        img = shifted.reshape(3, cell_h, cell_w, h_lat, w_lat).permute(0, 3, 1, 4, 2).reshape(3, work_h, work_w).float()
+
+        # Subtle overlay: red tint on holes H, yellow tint on boundary padding
+        h_mask = F.interpolate(holes_all[fl][None, None].float(), size=(work_h, work_w), mode="nearest")[0, 0] > 0.5
+        p_mask = F.interpolate(pad_all[fl][None, None].float(), size=(work_h, work_w), mode="nearest")[0, 0] > 0.5
+        if bool(h_mask.any()):
+            img[0, h_mask] = img[0, h_mask] * 0.55 + 255.0 * 0.45
+            img[1, h_mask] = img[1, h_mask] * 0.55
+            img[2, h_mask] = img[2, h_mask] * 0.55
+        if bool(p_mask.any()):
+            img[0, p_mask] = img[0, p_mask] * 0.70 + 255.0 * 0.30
+            img[1, p_mask] = img[1, p_mask] * 0.70 + 220.0 * 0.30
+            img[2, p_mask] = img[2, p_mask] * 0.70
+
+        warped_frames.append(img.round().clamp(0, 255).to(torch.uint8))
+
+    warped_t = torch.stack(warped_frames, dim=0)  # (F, 3, work_h, work_w)
+    if warped_t.shape[-2:] != (orig_h, orig_w):
+        warped_t = (
+            F.interpolate(warped_t.float(), size=(orig_h, orig_w), mode="bilinear", align_corners=False)
+            .round()
+            .clamp(0, 255)
+            .to(torch.uint8)
+        )
+    warped_cfhw = warped_t.permute(1, 0, 2, 3).contiguous()
+    return torch.cat((depth_cfhw, warped_cfhw), dim=3).contiguous()
 
 
 def _save_depth_video_mp4(depth_cfhw: torch.Tensor, fps: float, frame_offset: int = 0) -> str | None:
@@ -299,7 +381,11 @@ class StereoGraftRuntime:
         # 4. Disparity grid on latent cells
         _, _, f_lat, h_lat, w_lat = x0_5d.shape
         disp = disparity_cells(depths, (f_lat, h_lat, w_lat), work_w, float(max_disparity))
-        depth_cfhw = _depths_to_uint8_cfhw(depths, orig_frames, orig_h, orig_w) if save_depth_video else None
+        depth_cfhw = (
+            _build_debug_depth_and_warp_cfhw(work_cfhw, depths, disp, int(padding), orig_frames, orig_h, orig_w)
+            if save_depth_video
+            else None
+        )
         del depths
 
         # 5. Prepare LTX-2 patchifier, VideoLatentTools, sigmas, schedule
@@ -553,7 +639,7 @@ class StereoGraftRuntime:
             if save_depth_video and depth_win is not None:
                 depth_win = depth_win.cpu()
                 if depth_full is None:
-                    depth_full = depth_win.new_empty((3, frame_count, height, width))
+                    depth_full = depth_win.new_empty((3, frame_count, depth_win.shape[2], depth_win.shape[3]))
                     depth_full[:, :stop].copy_(depth_win)
                 else:
                     ov = min(window_overlap, int(depth_win.shape[1]))
