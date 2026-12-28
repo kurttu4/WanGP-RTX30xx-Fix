@@ -91,88 +91,89 @@ def _build_debug_depth_and_warp_cfhw(
     """
     from .core import _destinations, _nearest_covered_to_the_right
 
-    # 1. Left panel: grayscale depth
-    lo, hi = clip_depth_range(depths)
-    n_out = min(orig_frames, len(depths), int(work_cfhw.shape[1]))
-    d_frames = [(normalize_depth(depths[i], lo, hi) * 255.0).round().clip(0, 255).astype(np.uint8) for i in range(n_out)]
-    depth_t = torch.from_numpy(np.stack(d_frames, axis=0)).unsqueeze(1).repeat(1, 3, 1, 1)  # (F, 3, H, W)
-    if depth_t.shape[-2:] != (orig_h, orig_w):
-        depth_t = (
-            F.interpolate(depth_t.float(), size=(orig_h, orig_w), mode="bilinear", align_corners=False)
-            .round()
-            .clamp(0, 255)
-            .to(torch.uint8)
-        )
-    depth_cfhw = depth_t.permute(1, 0, 2, 3).contiguous()
+    with torch.device("cpu"):
+        # 1. Left panel: grayscale depth
+        lo, hi = clip_depth_range(depths)
+        n_out = min(orig_frames, len(depths), int(work_cfhw.shape[1]))
+        d_frames = [(normalize_depth(depths[i], lo, hi) * 255.0).round().clip(0, 255).astype(np.uint8) for i in range(n_out)]
+        depth_t = torch.from_numpy(np.stack(d_frames, axis=0)).unsqueeze(1).repeat(1, 3, 1, 1)  # (F, 3, H, W)
+        if depth_t.shape[-2:] != (orig_h, orig_w):
+            depth_t = (
+                F.interpolate(depth_t.float(), size=(orig_h, orig_w), mode="bilinear", align_corners=False)
+                .round()
+                .clamp(0, 255)
+                .to(torch.uint8)
+            )
+        depth_cfhw = depth_t.permute(1, 0, 2, 3).contiguous()
 
-    # 2. Right panel: exact 32x32 cell shift + background fill + hole/padding tint
-    f_lat, h_lat, w_lat = int(disp.shape[0]), int(disp.shape[1]), int(disp.shape[2])
-    work_h, work_w = int(work_cfhw.shape[2]), int(work_cfhw.shape[3])
-    cell_h, cell_w = work_h // h_lat, work_w // w_lat
-    w_cells = shift_cells(disp.cpu())
-    holes_all = hole_mask(disp.cpu())
-    pad_all = pad_right(holes_all, padding) if padding > 0 else torch.zeros_like(holes_all)
+        # 2. Right panel: exact 32x32 cell shift + background fill + hole/padding tint
+        f_lat, h_lat, w_lat = int(disp.shape[0]), int(disp.shape[1]), int(disp.shape[2])
+        work_h, work_w = int(work_cfhw.shape[2]), int(work_cfhw.shape[3])
+        cell_h, cell_w = work_h // h_lat, work_w // w_lat
+        w_cells = shift_cells(disp.cpu())
+        holes_all = hole_mask(disp.cpu())
+        pad_all = pad_right(holes_all, padding) if padding > 0 else torch.zeros_like(holes_all)
 
-    warped_frames = []
-    for p in range(n_out):
-        fl = 0 if n_out <= 1 else int(round(p / (n_out - 1) * (f_lat - 1)))
-        fl = max(0, min(f_lat - 1, fl))
-        w_hw = w_cells[fl]
-        n = h_lat * w_lat
-        idx, dx, valid, fdest = _destinations(w_hw)
-        e_src, e_dst = idx[valid], fdest[valid]
-        covered = torch.zeros(n, dtype=torch.bool)
-        covered[e_dst] = True
-        key = dx[valid].abs() * n + e_src
-        best = torch.full((n,), -1, dtype=key.dtype)
-        best.scatter_reduce_(0, e_dst, key, reduce="amax", include_self=True)
-        win = key == best[e_dst]
-        src_of_dest = torch.zeros(n, dtype=torch.long)
-        src_of_dest[e_dst[win]] = e_src[win]
+        warped_frames = []
+        for p in range(n_out):
+            fl = 0 if n_out <= 1 else int(round(p / (n_out - 1) * (f_lat - 1)))
+            fl = max(0, min(f_lat - 1, fl))
+            w_hw = w_cells[fl]
+            n = h_lat * w_lat
+            idx, dx, valid, fdest = _destinations(w_hw)
+            e_src, e_dst = idx[valid], fdest[valid]
+            covered = torch.zeros(n, dtype=torch.bool, device="cpu")
+            covered[e_dst] = True
+            key = dx[valid].abs() * n + e_src
+            best = torch.full((n,), -1, dtype=key.dtype, device="cpu")
+            best.scatter_reduce_(0, e_dst, key, reduce="amax", include_self=True)
+            win = key == best[e_dst]
+            src_of_dest = torch.zeros(n, dtype=torch.long, device="cpu")
+            src_of_dest[e_dst[win]] = e_src[win]
 
-        # Rearrange frame (3, h_lat*cell_h, w_lat*cell_w) -> (3, cell_h, cell_w, n)
-        frame = work_cfhw[:, p].cpu()
-        blocks = frame.view(3, h_lat, cell_h, w_lat, cell_w).permute(0, 2, 4, 1, 3).reshape(3, cell_h, cell_w, n)
-        shifted = blocks[:, :, :, src_of_dest].clone()
+            # Rearrange frame (3, h_lat*cell_h, w_lat*cell_w) -> (3, cell_h, cell_w, n)
+            frame = work_cfhw[:, p].cpu()
+            blocks = frame.view(3, h_lat, cell_h, w_lat, cell_w).permute(0, 2, 4, 1, 3).reshape(3, cell_h, cell_w, n)
+            shifted = blocks[:, :, :, src_of_dest].clone()
 
-        hole_1d = ~covered
-        if bool(hole_1d.any()):
-            nb_col = _nearest_covered_to_the_right(hole_1d.reshape(h_lat, w_lat))
-            rows = idx // w_lat
-            nb_flat = rows * w_lat + nb_col.reshape(n).clamp(max=w_lat - 1)
-            has_nb = (nb_col.reshape(n) < w_lat) & hole_1d
-            edge = hole_1d & ~has_nb
-            if bool(has_nb.any()):
-                shifted[:, :, :, has_nb] = shifted[:, :, :, nb_flat[has_nb]]
-            if bool(edge.any()):
-                shifted[:, :, :, edge] = blocks[:, :, :, edge]
+            hole_1d = ~covered
+            if bool(hole_1d.any()):
+                nb_col = _nearest_covered_to_the_right(hole_1d.reshape(h_lat, w_lat))
+                rows = idx // w_lat
+                nb_flat = rows * w_lat + nb_col.reshape(n).clamp(max=w_lat - 1)
+                has_nb = (nb_col.reshape(n) < w_lat) & hole_1d
+                edge = hole_1d & ~has_nb
+                if bool(has_nb.any()):
+                    shifted[:, :, :, has_nb] = shifted[:, :, :, nb_flat[has_nb]]
+                if bool(edge.any()):
+                    shifted[:, :, :, edge] = blocks[:, :, :, edge]
 
-        img = shifted.reshape(3, cell_h, cell_w, h_lat, w_lat).permute(0, 3, 1, 4, 2).reshape(3, work_h, work_w).float()
+            img = shifted.reshape(3, cell_h, cell_w, h_lat, w_lat).permute(0, 3, 1, 4, 2).reshape(3, work_h, work_w).float()
 
-        # Subtle overlay: red tint on holes H, yellow tint on boundary padding
-        h_mask = F.interpolate(holes_all[fl][None, None].float(), size=(work_h, work_w), mode="nearest")[0, 0] > 0.5
-        p_mask = F.interpolate(pad_all[fl][None, None].float(), size=(work_h, work_w), mode="nearest")[0, 0] > 0.5
-        if bool(h_mask.any()):
-            img[0, h_mask] = img[0, h_mask] * 0.55 + 255.0 * 0.45
-            img[1, h_mask] = img[1, h_mask] * 0.55
-            img[2, h_mask] = img[2, h_mask] * 0.55
-        if bool(p_mask.any()):
-            img[0, p_mask] = img[0, p_mask] * 0.70 + 255.0 * 0.30
-            img[1, p_mask] = img[1, p_mask] * 0.70 + 220.0 * 0.30
-            img[2, p_mask] = img[2, p_mask] * 0.70
+            # Subtle overlay: red tint on holes H, yellow tint on boundary padding
+            h_mask = F.interpolate(holes_all[fl][None, None].float(), size=(work_h, work_w), mode="nearest")[0, 0] > 0.5
+            p_mask = F.interpolate(pad_all[fl][None, None].float(), size=(work_h, work_w), mode="nearest")[0, 0] > 0.5
+            if bool(h_mask.any()):
+                img[0, h_mask] = img[0, h_mask] * 0.55 + 255.0 * 0.45
+                img[1, h_mask] = img[1, h_mask] * 0.55
+                img[2, h_mask] = img[2, h_mask] * 0.55
+            if bool(p_mask.any()):
+                img[0, p_mask] = img[0, p_mask] * 0.70 + 255.0 * 0.30
+                img[1, p_mask] = img[1, p_mask] * 0.70 + 220.0 * 0.30
+                img[2, p_mask] = img[2, p_mask] * 0.70
 
-        warped_frames.append(img.round().clamp(0, 255).to(torch.uint8))
+            warped_frames.append(img.round().clamp(0, 255).to(torch.uint8))
 
-    warped_t = torch.stack(warped_frames, dim=0)  # (F, 3, work_h, work_w)
-    if warped_t.shape[-2:] != (orig_h, orig_w):
-        warped_t = (
-            F.interpolate(warped_t.float(), size=(orig_h, orig_w), mode="bilinear", align_corners=False)
-            .round()
-            .clamp(0, 255)
-            .to(torch.uint8)
-        )
-    warped_cfhw = warped_t.permute(1, 0, 2, 3).contiguous()
-    return torch.cat((depth_cfhw, warped_cfhw), dim=3).contiguous()
+        warped_t = torch.stack(warped_frames, dim=0)  # (F, 3, work_h, work_w)
+        if warped_t.shape[-2:] != (orig_h, orig_w):
+            warped_t = (
+                F.interpolate(warped_t.float(), size=(orig_h, orig_w), mode="bilinear", align_corners=False)
+                .round()
+                .clamp(0, 255)
+                .to(torch.uint8)
+            )
+        warped_cfhw = warped_t.permute(1, 0, 2, 3).contiguous()
+        return torch.cat((depth_cfhw, warped_cfhw), dim=3).contiguous()
 
 
 def _save_depth_video_mp4(depth_cfhw: torch.Tensor, fps: float, frame_offset: int = 0) -> str | None:
