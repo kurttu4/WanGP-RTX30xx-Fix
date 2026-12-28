@@ -1,0 +1,495 @@
+# LTX-2.3 / LTX-2.5 StereoGraft Video-to-Stereo runtime for Wan2GP (12 GB VRAM friendly via mmgp offload)
+from __future__ import annotations
+
+import gc
+from dataclasses import replace
+from typing import Any
+
+import torch
+import torch.nn.functional as F
+from tqdm import tqdm
+
+from shared.utils import offload_registry
+from shared.utils.phase_progress import control_video_encoding
+
+from .core import branch as donor_branch
+from .core import build_v2s_schedule, compose_stereo, disparity_cells
+from .core import refresh as donor_refresh
+from .depth import estimate_inverse_depth
+
+RUNTIME_NAME = "StereoGraft 3D (LTX-2)"
+TEMPORAL_STRIDE = 8
+SPATIAL_BLOCK_SIZE = 32
+DEFAULT_WINDOW_FRAMES = 49
+MAX_WINDOW_FRAMES = 121
+WINDOW_OVERLAP_FRAMES = 9
+INVERT_SEED_OFFSET = 424242
+
+MODEL_TYPES = {
+    "stereograft_ltx23": "ltx2_22B_distilled_1_1",
+    "stereograft_ltx25": "ltx2_25_22B_distilled",
+}
+FAKE_MODEL_TYPES = {
+    "stereograft_ltx23": "stereograft_ltx23",
+    "stereograft_ltx25": "stereograft_ltx25",
+}
+
+
+def _report(progress_callback, phase: str, current: int | None = None, total: int | None = None, unit: str | None = None):
+    if callable(progress_callback):
+        progress_callback(phase, current, total, *([unit] if unit else []))
+
+
+def supported_spatial_size(size: int) -> int:
+    return max(SPATIAL_BLOCK_SIZE, round(int(size) / SPATIAL_BLOCK_SIZE) * SPATIAL_BLOCK_SIZE)
+
+
+def pad_window_frames(video: torch.Tensor) -> torch.Tensor:
+    frame_count = int(video.shape[1])
+    padded = max(TEMPORAL_STRIDE + 1, ((frame_count - 1 + TEMPORAL_STRIDE - 1) // TEMPORAL_STRIDE) * TEMPORAL_STRIDE + 1)
+    if padded == frame_count:
+        return video
+    return torch.cat((video, video[:, -1:].expand(-1, padded - frame_count, -1, -1)), dim=1)
+
+
+def window_starts(frame_count: int, window_size: int, window_overlap: int) -> tuple[int, ...]:
+    if window_overlap >= window_size:
+        window_overlap = max(0, window_size - TEMPORAL_STRIDE)
+    if frame_count <= window_size:
+        return (0,)
+    return tuple(range(0, frame_count - window_overlap, window_size - window_overlap))
+
+
+def crossfade_frames(previous: torch.Tensor, current: torch.Tensor) -> torch.Tensor:
+    weights = (
+        torch.linspace(0.0, torch.pi, previous.shape[1], device=previous.device, dtype=torch.float32)
+        .cos_()
+        .mul_(-0.5)
+        .add_(0.5)
+        .view(1, -1, 1, 1)
+    )
+    return previous.float().lerp_(current.float(), weights).round_().to(previous.dtype)
+
+
+def _build_sigmas(steps: int, latent_5d: torch.Tensor, device: torch.device) -> torch.Tensor:
+    try:
+        from models.ltx2.ltx_core.components.schedulers import LTX2Scheduler
+
+        sigmas = LTX2Scheduler().execute(steps=int(steps), latent=latent_5d).to(device=device, dtype=torch.float32)
+        if sigmas.numel() == int(steps) + 1 and float(sigmas[-1]) == 0.0:
+            return sigmas
+    except Exception:
+        pass
+    return torch.linspace(1.0, 0.0, int(steps) + 1, device=device, dtype=torch.float32)
+
+
+class StereoGraftRuntime:
+    def __init__(self) -> None:
+        self.variant: str | None = None
+        self.model: Any = None
+        self.offloadobj: Any = None
+
+    def load(self, variant: str) -> None:
+        if self.model is not None and self.variant == variant:
+            return
+        if variant not in MODEL_TYPES:
+            raise ValueError(f"Unknown StereoGraft variant: {variant}")
+        import wgp
+
+        self.release()
+        if not torch.cuda.is_available():
+            raise RuntimeError("StereoGraft LTX-2 requires CUDA")
+        self.variant = variant
+        try:
+            self.model, self.offloadobj = wgp.load_models(
+                MODEL_TYPES[variant],
+                override_profile=0,
+                output_type="video",
+                runtime_model_type=FAKE_MODEL_TYPES[variant],
+                track_as_main=False,
+                extension=True,
+            )
+            offload_registry.register_offloadobj(RUNTIME_NAME, self.offloadobj, self.release)
+        except Exception:
+            self.release()
+            raise
+
+    def release(self) -> None:
+        if self.offloadobj is not None:
+            offload_registry.unregister_offloadobj(RUNTIME_NAME, self.offloadobj)
+            self.offloadobj.release()
+        self.variant = self.model = self.offloadobj = None
+        gc.collect()
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+
+    def vae_tile_size(self, vae_config: int, output_height: int, output_width: int):
+        device_memory = torch.cuda.get_device_properties(0).total_memory / 1048576
+        mixed_precision = self.model.VAE_dtype == torch.float32
+        return self.model.vae.get_VAE_tile_size(
+            vae_config, device_memory, mixed_precision, output_height=output_height, output_width=output_width
+        )
+
+    @torch.inference_mode()
+    def _process_window(
+        self,
+        window_cfhw: torch.Tensor,
+        *,
+        prompt: str,
+        seed: int,
+        fps: float,
+        steps: int,
+        invert_iters: int,
+        max_disparity: float,
+        padding: int,
+        depth_mode: str,
+        vae_tile_size,
+        window_label: str,
+        abort_callback=None,
+        progress_callback=None,
+    ) -> torch.Tensor | None:
+        from models.ltx2.ltx2 import _build_tiling_config
+        from models.ltx2.ltx_core.model.video_vae import (
+            decode_video_to_tensor as vae_decode_video_to_tensor,
+            encode_video as vae_encode_video,
+        )
+        from models.ltx2.ltx_core.text_encoders.gemma import (
+            encode_text,
+            postprocess_text_embeddings,
+            resolve_text_connectors,
+        )
+        from models.ltx2.ltx_core.tools import VideoLatentTools
+        from models.ltx2.ltx_core.types import VideoLatentShape, VideoPixelShape
+        from models.ltx2.ltx_pipelines.utils.helpers import (
+            bind_interrupt_check,
+            cleanup_memory,
+            simple_denoising_func,
+        )
+
+        if callable(abort_callback) and abort_callback():
+            return None
+
+        pipeline = self.model.pipeline
+        device = self.model.device
+        dtype = torch.bfloat16
+        prefix = f"{window_label} - " if window_label else ""
+
+        _, orig_frames, orig_h, orig_w = map(int, window_cfhw.shape)
+        padded_cfhw = pad_window_frames(window_cfhw)
+        work_h, work_w = supported_spatial_size(orig_h), supported_spatial_size(orig_w)
+        if padded_cfhw.shape[-2:] != (work_h, work_w):
+            work_cfhw = (
+                F.interpolate(
+                    padded_cfhw.permute(1, 0, 2, 3).float(),
+                    size=(work_h, work_w),
+                    mode="bilinear",
+                    align_corners=False,
+                    antialias=True,
+                )
+                .round()
+                .clamp(0, 255)
+                .to(torch.uint8)
+                .permute(1, 0, 2, 3)
+                .contiguous()
+            )
+        else:
+            work_cfhw = padded_cfhw
+        work_frames = int(work_cfhw.shape[1])
+
+        # 1. Estimate inverse depth on the source window (frees GPU memory before LTX-2 runs)
+        depths = estimate_inverse_depth(
+            work_cfhw,
+            mode=depth_mode,
+            device=device,
+            progress_callback=lambda msg: _report(progress_callback, f"{prefix}{msg}"),
+        )
+        if callable(abort_callback) and abort_callback():
+            return None
+
+        # 2. Encode prompt via Wan2GP's cached Gemma text encoder
+        _report(progress_callback, f"{prefix}Encoding prompt")
+        clean_prompt = str(prompt or "").strip() or "a natural video scene, sharp focus, realistic motion"
+        text_encoder = pipeline._get_model("text_encoder")
+        feature_extractor, video_connector, audio_connector = resolve_text_connectors(text_encoder, None)
+        encode_fn = lambda prompts: postprocess_text_embeddings(
+            encode_text(text_encoder, prompts=prompts),
+            feature_extractor,
+            video_connector,
+            audio_connector,
+        )
+        contexts = pipeline.text_encoder_cache.encode(encode_fn, [clean_prompt], device=device, parallel=True)
+        video_context, _ = contexts[0]
+        del text_encoder, contexts
+        cleanup_memory()
+        if callable(abort_callback) and abort_callback():
+            return None
+
+        # 3. VAE encode the left view
+        _report(progress_callback, f"{prefix}VAE encoding left view")
+        source_f = work_cfhw.to(dtype=torch.float32).div_(127.5).sub_(1.0).unsqueeze(0).to(device=device, dtype=dtype)
+        tiling_config = _build_tiling_config(vae_tile_size, fps, self.model.vae.tile_latents)
+        video_encoder = pipeline._get_model("video_encoder")
+        with control_video_encoding():
+            x0_5d = vae_encode_video(source_f, video_encoder, tiling_config).to(device=device, dtype=torch.float32)
+        del source_f, video_encoder
+        cleanup_memory()
+        if callable(abort_callback) and abort_callback():
+            return None
+
+        # 4. Disparity grid on latent cells
+        _, _, f_lat, h_lat, w_lat = x0_5d.shape
+        disp = disparity_cells(depths, (f_lat, h_lat, w_lat), work_w, float(max_disparity))
+        del depths
+
+        # 5. Prepare LTX-2 patchifier, VideoLatentTools, sigmas, schedule
+        output_shape = VideoPixelShape(batch=1, frames=work_frames, height=work_h, width=work_w, fps=float(fps))
+        video_latent_shape = VideoLatentShape.from_pixel_shape(output_shape)
+        patchifier = pipeline.pipeline_components.video_patchifier
+        video_tools = VideoLatentTools(patchifier, video_latent_shape, float(fps))
+        base_state = video_tools.create_initial_state(device, dtype, x0_5d.to(dtype))
+        x0_tokens = patchifier.patchify(x0_5d).to(device=device, dtype=torch.float32)
+
+        sigmas = _build_sigmas(steps, x0_5d, device)
+        num_steps = int(sigmas.numel()) - 1
+        schedule = build_v2s_schedule(num_steps)
+        r0 = schedule[0]
+        refresh_steps = set(schedule[1:])
+        needed_steps = set(schedule)
+
+        transformer = pipeline._get_model("transformer")
+        bind_interrupt_check(transformer, abort_callback)
+        denoise_fn = simple_denoising_func(
+            video_context=video_context,
+            audio_context=None,
+            transformer=transformer,
+            skip_audio_to_video=True,
+        )
+
+        def _predict_x0(tokens_f32: torch.Tensor, step_idx: int) -> torch.Tensor | None:
+            st = replace(base_state, latent=tokens_f32.to(dtype))
+            denoised_video, _ = denoise_fn(st, None, sigmas, step_idx)
+            if denoised_video is None:
+                return None
+            return denoised_video.to(torch.float32)
+
+        # 6. Fixed-point Euler inversion from t=0 up to branch step r0
+        # Forward step j moves sigmas[j] -> sigmas[j+1].
+        # After step r, the state sits at sigma = sigmas[r+1].
+        # So we invert from k=1 (t_1 = sigmas[N-1]) up to k = N - 1 - r0 (t_M = sigmas[r0+1]).
+        max_k = num_steps - 1 - r0
+        left_states_cpu: dict[int, torch.Tensor] = {}
+        inv_gen = torch.Generator(device=device).manual_seed(int(seed) + INVERT_SEED_OFFSET)
+        xi = torch.randn(x0_tokens.shape, device=device, dtype=torch.float32, generator=inv_gen)
+
+        x_prev = x0_tokens.clone()
+        t_prev = 0.0
+        for k in range(1, max_k + 1):
+            if callable(abort_callback) and abort_callback():
+                return None
+            fwd_j = num_steps - k
+            t_curr = float(sigmas[fwd_j])
+            _report(progress_callback, f"{prefix}StereoGraft inversion", k, max_k, "step")
+            if k == 1:
+                x_curr = (1.0 - t_curr) * x_prev + t_curr * xi
+            else:
+                x_curr = x_prev.clone()
+            for _ in range(max(1, int(invert_iters))):
+                if callable(abort_callback) and abort_callback():
+                    return None
+                x0_hat = _predict_x0(x_curr, fwd_j)
+                if x0_hat is None:
+                    return None
+                v = (x_curr - x0_hat) / max(t_curr, 1e-6)
+                x_curr = x_prev + (t_curr - t_prev) * v
+            x_prev = x_curr
+            t_prev = t_curr
+            # State x_curr sits at sigmas[fwd_j], which is the state AFTER forward step (fwd_j - 1)
+            after_step = fwd_j - 1
+            if after_step in needed_steps:
+                unpatched = patchifier.unpatchify(x_curr, output_shape=video_latent_shape)
+                left_states_cpu[after_step] = unpatched.detach().cpu()
+
+        # 7. Branch right view at r0 and denoise with donor-chain refreshes
+        if r0 not in left_states_cpu:
+            # Fallback if schedule boundary landed on r0 without capture
+            left_states_cpu[r0] = patchifier.unpatchify(x_prev, output_shape=video_latent_shape).detach().cpu()
+
+        sigma_r0 = float(sigmas[r0 + 1])
+        r_latent_5d = donor_branch(
+            left_states_cpu[r0].to(device),
+            x0_5d,
+            disp,
+            sigma=sigma_r0,
+            seed=int(seed),
+            out_dtype=torch.float32,
+        )
+        r_tokens = patchifier.patchify(r_latent_5d).to(device=device, dtype=torch.float32)
+        del r_latent_5d
+
+        refresh_ordinal = 0
+        total_right_steps = num_steps - (r0 + 1)
+        for step_idx_local, j in enumerate(range(r0 + 1, num_steps), start=1):
+            if callable(abort_callback) and abort_callback():
+                return None
+            _report(progress_callback, f"{prefix}Generating right eye", step_idx_local, total_right_steps, "step")
+            sigma_curr = float(sigmas[j])
+            sigma_next = float(sigmas[j + 1])
+            right_x0_tokens = _predict_x0(r_tokens, j)
+            if right_x0_tokens is None:
+                return None
+            v = (r_tokens - right_x0_tokens) / max(sigma_curr, 1e-6)
+            r_tokens = r_tokens + (sigma_next - sigma_curr) * v
+
+            if j in refresh_steps and j in left_states_cpu:
+                right_x0_5d = patchifier.unpatchify(right_x0_tokens, output_shape=video_latent_shape)
+                refreshed_5d, _ = donor_refresh(
+                    left_states_cpu[j].to(device),
+                    right_x0_5d,
+                    disp,
+                    sigma=sigma_next,
+                    seed=int(seed),
+                    k=refresh_ordinal,
+                    padding=int(padding),
+                    out_dtype=torch.float32,
+                )
+                r_tokens = patchifier.patchify(refreshed_5d).to(device=device, dtype=torch.float32)
+                refresh_ordinal += 1
+                del right_x0_5d, refreshed_5d
+
+        cleanup_fn = getattr(denoise_fn, "_cleanup", None)
+        if callable(cleanup_fn):
+            cleanup_fn()
+        right_latent_5d = patchifier.unpatchify(r_tokens, output_shape=video_latent_shape).to(dtype)
+        del left_states_cpu, x0_5d, x0_tokens, r_tokens, transformer, video_context, base_state
+        cleanup_memory()
+
+        if callable(abort_callback) and abort_callback():
+            return None
+
+        # 8. VAE decode right eye
+        _report(progress_callback, f"{prefix}VAE decoding right eye")
+        decoded = vae_decode_video_to_tensor(
+            [right_latent_5d],
+            pipeline._get_model("video_decoder"),
+            tiling_config,
+            expected_frames=work_frames,
+            expected_height=work_h,
+            expected_width=work_w,
+            interrupt_check=abort_callback,
+        )
+        del right_latent_5d
+        cleanup_memory()
+        if decoded is None:
+            return None
+
+        # decoded is (F, H, W, 3) uint8
+        right_cfhw = decoded[:orig_frames].permute(3, 0, 1, 2).contiguous()
+        if right_cfhw.shape[-2:] != (orig_h, orig_w):
+            right_cfhw = (
+                F.interpolate(
+                    right_cfhw.permute(1, 0, 2, 3).float(),
+                    size=(orig_h, orig_w),
+                    mode="bilinear",
+                    align_corners=False,
+                    antialias=True,
+                )
+                .round()
+                .clamp(0, 255)
+                .to(torch.uint8)
+                .permute(1, 0, 2, 3)
+                .contiguous()
+            )
+        return right_cfhw
+
+    @torch.inference_mode()
+    def convert_to_stereo(
+        self,
+        sample: torch.Tensor,
+        *,
+        prompt: str = "",
+        seed: int = 0,
+        fps: float = 24.0,
+        steps: int = 16,
+        invert_iters: int = 2,
+        max_disparity: float = 48.0,
+        padding: int = 1,
+        stereo_layout: str = "sbs_full",
+        depth_mode: str = "auto",
+        window_size: int = DEFAULT_WINDOW_FRAMES,
+        window_overlap: int = WINDOW_OVERLAP_FRAMES,
+        vae_config: int = 0,
+        vae_tile_size=None,
+        abort_callback=None,
+        progress_callback=None,
+    ):
+        if self.model is None:
+            raise RuntimeError("StereoGraft LTX-2 model is not loaded")
+
+        # Ensure uint8 RGB (3, F, H, W)
+        if sample.dtype != torch.uint8:
+            src = sample.detach().float()
+            if src.min() < -0.1:
+                src = (src.clamp(-1.0, 1.0) + 1.0) * 127.5
+            elif src.max() <= 1.05:
+                src = src.clamp(0.0, 1.0) * 255.0
+            left_uint8 = src.round().clamp(0, 255).to(torch.uint8).cpu()
+        else:
+            left_uint8 = sample.detach().cpu()
+
+        frame_count, height, width = int(left_uint8.shape[1]), int(left_uint8.shape[2]), int(left_uint8.shape[3])
+        if vae_tile_size is None:
+            vae_tile_size = self.vae_tile_size(vae_config, supported_spatial_size(height), supported_spatial_size(width))
+
+        starts = window_starts(frame_count, window_size, window_overlap)
+        right_full: torch.Tensor | None = None
+
+        for idx, start in enumerate(tqdm(starts, desc="StereoGraft windows", unit="window"), start=1):
+            if callable(abort_callback) and abort_callback():
+                return None, None
+            stop = min(start + window_size, frame_count)
+            win_label = f"Window {idx}/{len(starts)}" if len(starts) > 1 else ""
+            right_win = self._process_window(
+                left_uint8[:, start:stop],
+                prompt=prompt,
+                seed=seed,
+                fps=fps,
+                steps=steps,
+                invert_iters=invert_iters,
+                max_disparity=max_disparity,
+                padding=padding,
+                depth_mode=depth_mode,
+                vae_tile_size=vae_tile_size,
+                window_label=win_label,
+                abort_callback=abort_callback,
+                progress_callback=progress_callback,
+            )
+            if right_win is None:
+                return None, None
+            right_win = right_win.cpu()
+            if right_full is None:
+                right_full = right_win.new_empty((3, frame_count, height, width))
+                right_full[:, :stop].copy_(right_win)
+            else:
+                ov = min(window_overlap, int(right_win.shape[1]))
+                if ov > 0:
+                    right_full[:, start : start + ov].copy_(
+                        crossfade_frames(right_full[:, start : start + ov], right_win[:, :ov])
+                    )
+                right_full[:, start + ov : stop].copy_(right_win[:, ov:])
+            del right_win
+
+        _report(progress_callback, "Composing stereo output")
+        stereo_out = compose_stereo(left_uint8, right_full, stereo_layout)
+        _report(progress_callback, "StereoGraft 3D complete")
+        return stereo_out, None
+
+
+RUNTIME = StereoGraftRuntime()
+
+
+def load_model(variant: str) -> None:
+    RUNTIME.load(variant)
+
+
+def release_model() -> None:
+    RUNTIME.release()

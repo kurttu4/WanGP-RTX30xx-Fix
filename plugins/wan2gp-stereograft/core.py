@@ -1,0 +1,284 @@
+# Adapted from StereoGraft (Ben David et al., 2026, MIT License)
+# https://github.com/IsraelBenDavid/StereoGraft
+"""Core StereoGraft geometry, donor-chain warping, schedule helpers, and stereo composition."""
+
+from __future__ import annotations
+
+import numpy as np
+import torch
+import torch.nn.functional as F
+
+HOLE_SEED_OFFSET = 555001
+PAD_SEED_OFFSET = 838001
+REFRESH_SEED_STRIDE = 7919
+
+STEREO_LAYOUTS = (
+    ("Side-by-Side Full (2x Width)", "sbs_full"),
+    ("Side-by-Side Half (Original Width)", "sbs_half"),
+    ("Red-Cyan Anaglyph", "anaglyph"),
+    ("Right Eye Only", "right_only"),
+)
+STEREO_LAYOUT_VALUES = {value for _, value in STEREO_LAYOUTS}
+
+
+def clip_depth_range(depths) -> tuple[float, float]:
+    """(z_min, z_max) over every frame of a clip (finite values only)."""
+    d = np.concatenate([np.asarray(x, dtype=np.float32).ravel() for x in depths])
+    d = d[np.isfinite(d)]
+    if d.size == 0:
+        return 0.0, 1.0
+    return float(d.min()), float(d.max())
+
+
+def normalize_depth(depth, lo: float, hi: float) -> np.ndarray:
+    """Map inverse depth to [0, 1] with 0 = farthest and 1 = nearest."""
+    d = np.asarray(depth, dtype=np.float32)
+    n = (d - lo) / (hi - lo + 1e-8)
+    return np.clip(n, 0.0, 1.0)
+
+
+def _frame_for_latent(fl: int, f_lat: int, n_pix: int) -> int:
+    p = 0 if f_lat <= 1 else int(round(fl / (f_lat - 1) * (n_pix - 1)))
+    return max(0, min(n_pix - 1, p))
+
+
+def disparity_cells(depths, latent_grid, image_width: int, max_disparity_px: float) -> torch.Tensor:
+    """Per-cell disparity (F, H, W) in latent cells from per-frame inverse depth maps."""
+    f_lat, h_lat, w_lat = (int(v) for v in latent_grid)
+    lo, hi = clip_depth_range(depths)
+    scale = float(image_width) / float(w_lat)
+    out = torch.zeros(f_lat, h_lat, w_lat, dtype=torch.float32)
+    for fl in range(f_lat):
+        n = normalize_depth(depths[_frame_for_latent(fl, f_lat, len(depths))], lo, hi)
+        disp_px = np.ascontiguousarray(n * float(max_disparity_px), dtype=np.float32)
+        grid = F.interpolate(
+            torch.from_numpy(disp_px)[None, None],
+            size=(h_lat, w_lat),
+            mode="bilinear",
+            align_corners=False,
+        )[0, 0]
+        out[fl] = grid / scale
+    return out
+
+
+def shift_cells(disp: torch.Tensor) -> torch.Tensor:
+    return torch.round(disp).to(torch.long)
+
+
+def _destinations(w_hw: torch.Tensor):
+    H, W = int(w_hw.shape[0]), int(w_hw.shape[1])
+    n = H * W
+    dx = -w_hw.reshape(n)
+    idx = torch.arange(n, device=w_hw.device)
+    py, px = idx // W, idx % W
+    fdx = px + dx
+    valid = (fdx >= 0) & (fdx < W)
+    fdest = py * W + fdx.clamp(0, W - 1)
+    return idx, dx, valid, fdest
+
+
+def hole_mask(disp: torch.Tensor) -> torch.Tensor:
+    w = shift_cells(disp)
+    out = []
+    for f in range(int(w.shape[0])):
+        H, W = int(w.shape[1]), int(w.shape[2])
+        _, _, valid, fdest = _destinations(w[f])
+        covered = torch.zeros(H * W, dtype=torch.bool, device=w.device)
+        covered[fdest[valid]] = True
+        out.append((~covered).reshape(H, W))
+    return torch.stack(out)
+
+
+def _nearest_covered_to_the_right(hole_hw: torch.Tensor) -> torch.Tensor:
+    H, W = hole_hw.shape
+    col = torch.arange(W, device=hole_hw.device).expand(H, W)
+    cand = torch.where(hole_hw, torch.full_like(col, W), col)
+    return torch.flip(torch.cummin(torch.flip(cand, dims=[1]), dim=1).values, dims=[1])
+
+
+@torch.no_grad()
+def _shift_frame(latent: torch.Tensor, w_hw: torch.Tensor, background=None, sigma=None, generator=None):
+    C, H, W = latent.shape
+    n = H * W
+    device = latent.device
+    flat = latent.to(torch.float32).reshape(C, n)
+    idx, dx, valid, fdest = _destinations(w_hw)
+    e_src, e_dst = idx[valid], fdest[valid]
+
+    covered = torch.zeros(n, dtype=torch.bool, device=device)
+    covered[e_dst] = True
+    key = dx[valid].abs() * n + e_src
+    best = torch.full((n,), -1, dtype=key.dtype, device=device)
+    best.scatter_reduce_(0, e_dst, key, reduce="amax", include_self=True)
+    win = key == best[e_dst]
+    src_of_dest = torch.zeros(n, dtype=torch.long, device=device)
+    src_of_dest[e_dst[win]] = e_src[win]
+
+    out = flat[:, src_of_dest]
+    hole = ~covered
+    if background is None or not bool(hole.any()):
+        return out.reshape(C, H, W)
+
+    nb_col = _nearest_covered_to_the_right(hole.reshape(H, W))
+    rows = idx // W
+    nb_flat = rows * W + nb_col.reshape(n).clamp(max=W - 1)
+    has_nb = (nb_col.reshape(n) < W) & hole
+    edge = hole & ~has_nb
+    sg = float(sigma)
+    a = 1.0 - sg
+    bg = background.to(device=device, dtype=torch.float32).reshape(C, n)
+    bg_shifted = bg[:, src_of_dest]
+    for sel, guess in ((has_nb, lambda m: bg_shifted[:, nb_flat[m]]), (edge, lambda m: bg[:, m])):
+        n_sel = int(sel.sum())
+        if not n_sel:
+            continue
+        z = torch.randn(C, n_sel, device=device, dtype=torch.float32, generator=generator)
+        out[:, sel] = a * guess(sel) + sg * z
+    return out.reshape(C, H, W)
+
+
+@torch.no_grad()
+def shift_video(latent: torch.Tensor, disp: torch.Tensor, background=None, sigma=None, seed: int = 0):
+    C, F_dim, H, W = latent.shape
+    device = latent.device
+    w = shift_cells(disp.to(device))
+    out = torch.empty((C, F_dim, H, W), device=device, dtype=torch.float32)
+    for f in range(F_dim):
+        gen = torch.Generator(device=device).manual_seed(int(seed) + f)
+        out[:, f] = _shift_frame(
+            latent[:, f],
+            w[f],
+            None if background is None else background[:, f],
+            sigma,
+            gen,
+        )
+    return out
+
+
+def pad_right(hole: torch.Tensor, cells: int) -> torch.Tensor:
+    h = hole.bool()
+    ext = h.clone()
+    for d in range(1, int(cells) + 1):
+        ext[..., d:] |= h[..., :-d]
+    return ext & ~h
+
+
+@torch.no_grad()
+def branch(
+    left_state: torch.Tensor,
+    left_x0: torch.Tensor,
+    disp: torch.Tensor,
+    sigma: float,
+    seed: int,
+    out_dtype: torch.dtype,
+) -> torch.Tensor:
+    """Create the right view from the left at the branch step."""
+    x = left_state[0].to(torch.float32)
+    bg = left_x0.to(device=x.device, dtype=torch.float32)[0]
+    return shift_video(x, disp, background=bg, sigma=float(sigma), seed=seed)[None].to(out_dtype)
+
+
+@torch.no_grad()
+def refresh(
+    left_state: torch.Tensor,
+    right_x0: torch.Tensor,
+    disp: torch.Tensor,
+    sigma: float,
+    seed: int,
+    k: int,
+    padding: int,
+    out_dtype: torch.dtype,
+):
+    """One refresh of the donor chain."""
+    x = shift_video(left_state[0].to(torch.float32), disp)[None].to(out_dtype)
+    hole = hole_mask(disp.to(x.device)).to(x.device)
+    n_hole = int(hole.sum())
+    info = {"n_hole": n_hole, "n_pad": 0}
+    if n_hole == 0:
+        return x, info
+    sg = float(sigma)
+    c = x.shape[1]
+    donor = right_x0.to(device=x.device, dtype=torch.float32)[0]
+
+    x = x.to(torch.float32)
+    gen = torch.Generator(device=x.device).manual_seed(int(seed) + HOLE_SEED_OFFSET + REFRESH_SEED_STRIDE * int(k))
+    eps = torch.randn(c, n_hole, device=x.device, dtype=torch.float32, generator=gen)
+    x[0][:, hole] = (1.0 - sg) * donor[:, hole].clone() + sg * eps
+    x = x.to(out_dtype)
+
+    if padding > 0:
+        extra = pad_right(hole, padding)
+        n_pad = int(extra.sum())
+        info["n_pad"] = n_pad
+        if n_pad:
+            x = x.to(torch.float32)
+            gen = torch.Generator(device=x.device).manual_seed(
+                int(seed) + PAD_SEED_OFFSET + REFRESH_SEED_STRIDE * int(k)
+            )
+            eps = torch.randn(c, n_pad, device=x.device, dtype=torch.float32, generator=gen)
+            x[0][:, extra] = (1.0 - sg) * donor[:, extra] + sg * eps
+            x = x.to(out_dtype)
+    return x, info
+
+
+def build_v2s_schedule(steps: int) -> list[int]:
+    """Compute proportional branch + refresh step indices for a given Euler step count.
+
+    Paper default for 100 steps is [30, 40, 50, 60, 70, 80] (branch at 30%, refresh every 10% up to 80%).
+    """
+    steps = max(8, int(steps))
+    if steps >= 50:
+        r0 = int(round(steps * 0.30))
+        rm = int(round(steps * 0.80))
+        stride = max(1, int(round(steps * 0.10)))
+    elif steps >= 16:
+        r0 = int(round(steps * 0.25))
+        rm = int(round(steps * 0.80))
+        stride = max(1, int(round((rm - r0) / 4)))
+    else:
+        r0 = max(1, int(round(steps * 0.25)))
+        rm = max(r0 + 1, steps - 2)
+        stride = max(1, (rm - r0) // 2)
+    sched = list(range(r0, min(rm + 1, steps - 1), stride))
+    if not sched:
+        sched = [max(1, min(steps - 2, r0))]
+    return sched
+
+
+def compose_stereo(left: torch.Tensor, right: torch.Tensor, layout: str) -> torch.Tensor:
+    """Combine left and right RGB tensors of shape (3, F, H, W) uint8 into the requested stereo layout."""
+    layout = str(layout or "sbs_full").strip().lower()
+    if right.shape != left.shape:
+        right = F.interpolate(
+            right.permute(1, 0, 2, 3).float(),
+            size=(left.shape[2], left.shape[3]),
+            mode="bilinear",
+            align_corners=False,
+        ).round().clamp(0, 255).to(torch.uint8).permute(1, 0, 2, 3).contiguous()
+    if layout == "right_only":
+        return right.contiguous()
+    if layout == "anaglyph":
+        out = torch.empty_like(left)
+        out[0] = left[0]
+        out[1] = right[1]
+        out[2] = right[2]
+        return out
+    if layout == "sbs_half":
+        half_w = max(2, (left.shape[3] // 2) * 2 // 2)
+        l_half = F.interpolate(
+            left.permute(1, 0, 2, 3).float(),
+            size=(left.shape[2], half_w),
+            mode="bilinear",
+            align_corners=False,
+            antialias=True,
+        ).round().clamp(0, 255).to(torch.uint8).permute(1, 0, 2, 3)
+        r_half = F.interpolate(
+            right.permute(1, 0, 2, 3).float(),
+            size=(right.shape[2], half_w),
+            mode="bilinear",
+            align_corners=False,
+            antialias=True,
+        ).round().clamp(0, 255).to(torch.uint8).permute(1, 0, 2, 3)
+        return torch.cat((l_half, r_half), dim=3).contiguous()
+    # Default: sbs_full
+    return torch.cat((left, right), dim=3).contiguous()

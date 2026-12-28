@@ -1,0 +1,318 @@
+# Spatial postprocessor bridge registering StereoGraft in Wan2GP Postprocessing & Media Flow
+from __future__ import annotations
+
+import sys
+from typing import Any, Callable
+
+from postprocessing.spatial_upsamplers import (
+    PARAMETER_UI_LATE_POSTPROCESSING,
+    PARAMETER_UI_MEDIA_FLOW,
+    PARAMETER_UI_POSTPROCESSING,
+    POSTPROCESSING_CATEGORY_REFINER,
+    SimpleScaleSuffixMixin,
+    UPSAMPLER_PROFILE_VIDEO,
+    UPSAMPLER_TYPE_POSTPROCESSING,
+)
+
+from .core import STEREO_LAYOUTS
+from .depth import DEPTH_MODES
+from .runtime import (
+    DEFAULT_WINDOW_FRAMES,
+    MAX_WINDOW_FRAMES,
+    MODEL_TYPES,
+    RUNTIME_NAME,
+    TEMPORAL_STRIDE,
+    WINDOW_OVERLAP_FRAMES,
+)
+
+DEFAULT_PROMPT = "a natural video scene, sharp focus, realistic motion"
+
+
+def _stereo_parameters() -> list[dict[str, Any]]:
+    ui_targets = (PARAMETER_UI_POSTPROCESSING, PARAMETER_UI_LATE_POSTPROCESSING, PARAMETER_UI_MEDIA_FLOW)
+    return [
+        {
+            "name": "stereo_layout",
+            "setting": "stereo_layout",
+            "type": "string",
+            "component": "dropdown",
+            "choices": list(STEREO_LAYOUTS),
+            "default": "sbs_full",
+            "label": "Stereo Output Format",
+            "description": "Side-by-Side Full (2x width), Side-by-Side Half (VR/TV), Red-Cyan Anaglyph, or Right Eye Only.",
+            "ui": ui_targets,
+            "required": False,
+        },
+        {
+            "name": "max_disparity",
+            "setting": "max_disparity",
+            "type": "number",
+            "component": "slider",
+            "minimum": 16,
+            "maximum": 96,
+            "step": 4,
+            "default": 48,
+            "label": "Stereo Strength (Max Disparity px)",
+            "description": "Maximum horizontal shift in pixels for the nearest objects. 32-48 is comfortable; 64 gives strong 3D on distilled models.",
+            "ui": ui_targets,
+            "required": False,
+        },
+        {
+            "name": "stereo_steps",
+            "setting": "stereo_steps",
+            "type": "integer",
+            "component": "slider",
+            "minimum": 8,
+            "maximum": 100,
+            "step": 2,
+            "default": 16,
+            "label": "Euler Steps",
+            "description": "16-24 is fast for distilled models; 50-100 matches the paper quality (slower).",
+            "ui": ui_targets,
+            "required": False,
+        },
+        {
+            "name": "invert_iters",
+            "setting": "invert_iters",
+            "type": "integer",
+            "component": "slider",
+            "minimum": 1,
+            "maximum": 3,
+            "step": 1,
+            "default": 2,
+            "label": "Inversion Iterations",
+            "description": "Fixed-point Euler inversion iterations per step (2 is a good speed/accuracy balance).",
+            "ui": ui_targets,
+            "required": False,
+        },
+        {
+            "name": "depth_mode",
+            "setting": "depth_mode",
+            "type": "string",
+            "component": "dropdown",
+            "choices": list(DEPTH_MODES),
+            "default": "auto",
+            "label": "Depth Estimator",
+            "description": "Auto uses Depth Anything V3 if downloaded, otherwise built-in Depth Anything V2 ViT-L.",
+            "ui": ui_targets,
+            "required": False,
+        },
+    ]
+
+
+class StereoGraftBridge(SimpleScaleSuffixMixin):
+    METHODS = (
+        ("StereoGraft 3D - LTX 2.3 Distilled 1.1", "stereograft_ltx23"),
+        ("StereoGraft 3D - LTX 2.5 Distilled", "stereograft_ltx25"),
+    )
+    MULTIPLIERS: dict[str, tuple[float, ...]] = {}
+    MIN_WINDOW_FRAMES = TEMPORAL_STRIDE + 1
+    WINDOW_SIZE_VALUES = tuple(range(MIN_WINDOW_FRAMES, MAX_WINDOW_FRAMES + 1, TEMPORAL_STRIDE))
+    WINDOW_OVERLAP_VALUES = tuple(range(1, MAX_WINDOW_FRAMES, TEMPORAL_STRIDE))
+
+    def __init__(self, server_config: dict[str, Any], files_locator):
+        self.server_config = server_config
+        self.files_locator = files_locator
+
+    @classmethod
+    def default_config(cls) -> dict[str, Any]:
+        return {
+            "window_size": DEFAULT_WINDOW_FRAMES,
+            "window_overlap": WINDOW_OVERLAP_FRAMES,
+        }
+
+    @classmethod
+    def normalize_config_section(cls, config: dict[str, Any]) -> dict[str, Any]:
+        normalized = cls.default_config()
+        normalized.update(config or {})
+        normalized.pop("version", None)
+        try:
+            ws = int(normalized["window_size"])
+        except (TypeError, ValueError):
+            ws = DEFAULT_WINDOW_FRAMES
+        try:
+            ov = int(normalized["window_overlap"])
+        except (TypeError, ValueError):
+            ov = WINDOW_OVERLAP_FRAMES
+        normalized["window_size"] = ws if ws in cls.WINDOW_SIZE_VALUES else DEFAULT_WINDOW_FRAMES
+        normalized["window_overlap"] = ov if ov in cls.WINDOW_OVERLAP_VALUES else WINDOW_OVERLAP_FRAMES
+        if normalized["window_overlap"] >= normalized["window_size"]:
+            normalized["window_overlap"] = max(1, normalized["window_size"] - TEMPORAL_STRIDE)
+        return normalized
+
+    def config(self) -> dict[str, Any]:
+        from postprocessing import spatial_upsamplers as upsampler_api
+
+        return upsampler_api.read_config_section(self.server_config, self)
+
+    def create_config_ui(self, gr, config: dict[str, Any], *, lock_config: bool = False):
+        with gr.Group():
+            with gr.Row():
+                window_size = gr.Slider(
+                    self.MIN_WINDOW_FRAMES,
+                    MAX_WINDOW_FRAMES,
+                    value=config["window_size"],
+                    step=TEMPORAL_STRIDE,
+                    label="StereoGraft Window Size (Frames)",
+                    info="Frames per StereoGraft window (49 recommended for 12 GB VRAM).",
+                    interactive=not lock_config,
+                )
+                window_overlap = gr.Slider(
+                    1,
+                    max(1, config["window_size"] - TEMPORAL_STRIDE),
+                    value=config["window_overlap"],
+                    step=TEMPORAL_STRIDE,
+                    label="StereoGraft Window Overlap (Frames)",
+                    info="Frames crossfaded between consecutive windows.",
+                    interactive=not lock_config,
+                )
+
+        def _update_ov(new_ws, cur_ov):
+            maximum = max(1, int(new_ws) - TEMPORAL_STRIDE)
+            return gr.update(maximum=maximum, value=min(int(cur_ov), maximum))
+
+        window_size.change(_update_ov, inputs=[window_size, window_overlap], outputs=window_overlap)
+        return [("window_size", window_size), ("window_overlap", window_overlap)]
+
+    @classmethod
+    def query_upsampler_def(cls) -> dict[str, Any]:
+        params = _stereo_parameters()
+        return {
+            "name": RUNTIME_NAME,
+            "upsampler_types": (UPSAMPLER_TYPE_POSTPROCESSING,),
+            "media": ("video",),
+            "profile": UPSAMPLER_PROFILE_VIDEO,
+            "config_key": "stereograft",
+            "pos": 48,
+            "method_pos": {"stereograft_ltx23": 48, "stereograft_ltx25": 49},
+            "methods": list(cls.METHODS),
+            "vae_methods": [],
+            "multipliers": cls.MULTIPLIERS,
+            "default_spatial_upsampling": "stereograft_ltx23",
+            "default_prompt": DEFAULT_PROMPT,
+            "source_audio_conditioning": False,
+            "postprocessing_category": POSTPROCESSING_CATEGORY_REFINER,
+            "description": (
+                "Training-free Video-to-Stereo (3D SBS / Anaglyph) via Stereo Branching "
+                "using LTX-2.3 or LTX-2.5 with Wan2GP mmgp VRAM offloading."
+            ),
+            "method_descriptions": {
+                "stereograft_ltx23": "Convert 2D video into 3D stereoscopic video using LTX-2.3 Distilled 1.1 + Depth Anything.",
+                "stereograft_ltx25": "Convert 2D video into 3D stereoscopic video using LTX-2.5 Distilled + Depth Anything.",
+            },
+            "method_parameters": {
+                "stereograft_ltx23": params,
+                "stereograft_ltx25": params,
+            },
+        }
+
+    def enabled(self) -> bool:
+        return True
+
+    def query_chunking(self, spatial_upsampling):
+        from .process_handler import HANDLER
+
+        return HANDLER
+
+    def validate_upsampling(self, spatial_upsampling, image_mode: int) -> str:
+        if image_mode:
+            return "StereoGraft is available for videos only"
+        split = self.split_value(spatial_upsampling)
+        if split is None or split[0] not in MODEL_TYPES:
+            return f"Unknown StereoGraft method: {spatial_upsampling}"
+        return ""
+
+    def download(
+        self,
+        process_files: Callable[..., Any],
+        send_cmd=None,
+        status_text: str | None = None,
+        spatial_upsampling=None,
+    ) -> bool:
+        split = self.split_value(spatial_upsampling)
+        if split is None or split[0] not in MODEL_TYPES:
+            return False
+        wgp = sys.modules.get("wgp")
+        if wgp is None:
+            return False
+        from shared.utils.download import send_download_status
+
+        send_download_status(send_cmd, status_text)
+        model_type = MODEL_TYPES[split[0]]
+        model_def = wgp.get_model_def(model_type)
+        transformer = wgp.get_model_filename(
+            model_type, wgp.transformer_quantization, wgp.transformer_dtype_policy, model_def=model_def
+        )
+        wgp.download_models(transformer, model_type, 0, -1, model_def=model_def)
+        text_encoder_urls = wgp.get_model_recursive_prop(
+            model_type, "text_encoder_URLs", return_list=True, model_def=model_def
+        )
+        text_encoder = wgp.get_model_filename(
+            model_type, wgp.text_encoder_quantization, wgp.transformer_dtype_policy, URLs=text_encoder_urls
+        )
+        wgp.download_models(
+            text_encoder, model_type, 2, -1, force_path=model_def["text_encoder_folder"], model_def=model_def
+        )
+        return True
+
+    def load_upsampler(self, spatial_upsampling, *, process_files: Callable[..., Any], **kwargs):
+        error = self.validate_upsampling(spatial_upsampling, 0)
+        if error:
+            raise ValueError(error)
+        self.download(process_files, spatial_upsampling=spatial_upsampling)
+        from .runtime import load_model
+
+        load_model(self.split_value(spatial_upsampling)[0])
+
+    def upscale(
+        self,
+        sample,
+        spatial_upsampling,
+        *,
+        vae_config: int = 0,
+        vae_tile_size=None,
+        seed=0,
+        fps=24.0,
+        prompt="",
+        stereo_layout="sbs_full",
+        max_disparity=48,
+        stereo_steps=16,
+        invert_iters=2,
+        depth_mode="auto",
+        still_image=False,
+        abort_callback=None,
+        progress_callback=None,
+        **kwargs,
+    ):
+        if still_image:
+            raise ValueError("StereoGraft is available for videos only")
+        split = self.split_value(spatial_upsampling)
+        if split is None or split[0] not in MODEL_TYPES:
+            raise ValueError(f"Unknown StereoGraft method: {spatial_upsampling}")
+
+        from .runtime import RUNTIME
+
+        cfg = self.config()
+        return RUNTIME.convert_to_stereo(
+            sample,
+            prompt=prompt,
+            seed=int(seed or 0),
+            fps=float(fps or 24.0),
+            steps=int(stereo_steps or 16),
+            invert_iters=int(invert_iters or 2),
+            max_disparity=float(max_disparity or 48.0),
+            padding=1,
+            stereo_layout=str(stereo_layout or "sbs_full"),
+            depth_mode=str(depth_mode or "auto"),
+            window_size=int(cfg.get("window_size", DEFAULT_WINDOW_FRAMES)),
+            window_overlap=int(cfg.get("window_overlap", WINDOW_OVERLAP_FRAMES)),
+            vae_config=int(vae_config or 0),
+            vae_tile_size=vae_tile_size,
+            abort_callback=abort_callback,
+            progress_callback=progress_callback,
+        )
+
+    def release_vram(self) -> None:
+        from .runtime import release_model
+
+        release_model()

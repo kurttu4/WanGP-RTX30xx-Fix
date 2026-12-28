@@ -1,0 +1,7 @@
+{
+  "name": "StereoGraft (2D to 3D Stereo)",
+  "author": "kurttu4",
+  "version": "1.0.0",
+  "description": "Training-free Video-to-Stereo (3D SBS / Anaglyph) via Stereo Branching for LTX-2.3 & LTX-2.5 in Media Flow and Postprocessing.",
+  "type": "extension"
+}
