@@ -225,23 +225,25 @@ def build_v2s_schedule(steps: int) -> list[int]:
     """Compute proportional branch + refresh step indices for a given Euler step count.
 
     Paper default for 100 steps is [30, 40, 50, 60, 70, 80] (branch at 30%, refresh every 10% up to 80%).
+    For distilled low-step runs (< 40 steps), stop refreshing earlier (~65%) so the model has
+    enough clean final steps to remove noise and blend hole boundaries seamlessly.
     """
     steps = max(8, int(steps))
-    if steps >= 50:
+    if steps >= 40:
         r0 = int(round(steps * 0.30))
         rm = int(round(steps * 0.80))
         stride = max(1, int(round(steps * 0.10)))
-    elif steps >= 16:
+    elif steps >= 14:
         r0 = int(round(steps * 0.25))
-        rm = int(round(steps * 0.80))
-        stride = max(1, int(round((rm - r0) / 4)))
+        rm = int(round(steps * 0.65))
+        stride = max(1, int(round((rm - r0) / 3)))
     else:
         r0 = max(1, int(round(steps * 0.25)))
-        rm = max(r0 + 1, steps - 2)
-        stride = max(1, (rm - r0) // 2)
-    sched = list(range(r0, min(rm + 1, steps - 1), stride))
+        rm = max(r0 + 1, int(round(steps * 0.55)))
+        stride = max(1, rm - r0)
+    sched = list(range(r0, min(rm + 1, steps - 2), stride))
     if not sched:
-        sched = [max(1, min(steps - 2, r0))]
+        sched = [max(1, min(steps - 3, r0))]
     return sched
 
 
