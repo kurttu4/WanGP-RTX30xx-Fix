@@ -352,20 +352,33 @@ def pixel_warp_video(
                 n_t = torch.from_numpy(n)
 
             if block_size > 1:
-                gh = max(1, H // block_size)
-                gw = max(1, W // block_size)
+                # Smooth noisy depth edges WITHOUT creating jagged square saw-tooth staircases on diagonal limbs:
+                # morphological closing+opening (max/min pool) preserves crisp curved silhouettes cleanly.
+                k = max(3, int(block_size) | 1)
+                pad_k = k // 2
                 t4 = n_t[None, None]
-                b_avg = F.adaptive_avg_pool2d(t4, output_size=(gh, gw))
-                b_max = F.adaptive_max_pool2d(t4, output_size=(gh, gw))
-                b_blend = 0.65 * b_avg + 0.35 * b_max
-                # Keep block edges crisp (nearest) without quantizing disparity to block_size multiples:
-                # smooth surfaces step by only 1-3px (filtered as stretch cracks), while real depth jumps stay solid.
-                n_t = F.interpolate(b_blend, size=(H, W), mode="nearest")[0, 0]
+                # Edge-preserving depth smoothing: slight closing removes thin hair noise, avg smooths flats
+                closed = -F.max_pool2d(-F.max_pool2d(t4, kernel_size=k, stride=1, padding=pad_k), kernel_size=k, stride=1, padding=pad_k)
+                n_t = (0.5 * t4 + 0.5 * closed)[0, 0]
 
             w_hw = torch.round(n_t * float(max_disparity_px)).to(torch.long)
+            min_gap = max(6, int(round(float(max_disparity_px) * 0.25)))
+
+            # Drop "flying" anti-aliased depth-cliff pixels (mixed half-skin / half-wall ramp pixels)
+            # so they don't leave a dark/fuzzy fringe hanging off the right edge of arms/elbows.
+            w_f = w_hw.float()
+            diff_l = torch.zeros_like(w_f)
+            diff_r = torch.zeros_like(w_f)
+            diff_l[:, 1:] = (w_f[:, 1:] - w_f[:, :-1]).abs()
+            diff_r[:, :-1] = (w_f[:, :-1] - w_f[:, 1:]).abs()
+            max_diff = torch.maximum(diff_l, diff_r)
+            local_max_w = F.max_pool2d(w_f[None, None], kernel_size=(1, 5), stride=1, padding=(0, 2))[0, 0]
+            cliff_thresh = max(3.0, float(min_gap) * 0.45)
+            flying_hw = (max_diff >= cliff_thresh) & (w_f < local_max_w - 2.0)
+
             dx = -w_hw.reshape(n_pix)
             fdx = px + dx
-            valid = (fdx >= 0) & (fdx < W)
+            valid = (fdx >= 0) & (fdx < W) & (~flying_hw.reshape(n_pix))
             fdest = py * W + fdx.clamp(0, W - 1)
             e_src, e_dst = idx[valid], fdest[valid]
 
@@ -390,7 +403,6 @@ def pixel_warp_video(
             # from small surface-stretch cracks on curved skin/hair/angled walls.
             # 1D horizontal morphological opening: only gaps >= min_gap consecutive pixels survive.
             hole_f = hole_hw[None, None].float()
-            min_gap = max(6, int(round(float(max_disparity_px) * 0.25)))
             # Erode horizontally by min_gap (exact: pixel is 1 iff min_gap consecutive pixels are 1)
             if W >= min_gap:
                 # Pad right by min_gap-1 with 0 so output width == W, then dilate back left by min_gap-1
