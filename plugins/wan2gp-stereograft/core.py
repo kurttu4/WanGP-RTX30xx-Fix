@@ -321,15 +321,17 @@ def pixel_warp_video(
     video_cfhw: torch.Tensor,
     depths: list[np.ndarray],
     max_disparity_px: float,
+    block_size: int = 1,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Exact 1x1 pixel-space depth warp (forward z-buffer splat, near-wins) with clean background fill.
+    """Pixel-space depth warp (forward z-buffer splat, near-wins) with optional block_size quantization (1, 4, 8, 16 px).
 
     Returns:
-        warped_cfhw: (3, F, H, W) uint8 CPU tensor — 1x1 pixel-warped right view with background-filled holes.
-        holes_fhw: (F, H, W) bool CPU tensor — exact 1x1 pixel disocclusion mask (True = hole to inpaint).
+        warped_cfhw: (3, F, H, W) uint8 CPU tensor — warped right view with background-filled holes.
+        holes_fhw: (F, H, W) bool CPU tensor — disocclusion mask (True = hole to inpaint).
     """
     with torch.device("cpu"):
         _, F_dim, H, W = map(int, video_cfhw.shape)
+        block_size = max(1, int(block_size))
         n_pix = H * W
         lo, hi = clip_depth_range(depths)
         idx = torch.arange(n_pix, dtype=torch.long)
@@ -349,7 +351,18 @@ def pixel_warp_video(
             else:
                 n_t = torch.from_numpy(n)
 
-            w_hw = torch.round(n_t * float(max_disparity_px)).to(torch.long)
+            if block_size > 1:
+                gh = max(1, H // block_size)
+                gw = max(1, W // block_size)
+                t4 = n_t[None, None]
+                b_avg = F.adaptive_avg_pool2d(t4, output_size=(gh, gw))
+                b_max = F.adaptive_max_pool2d(t4, output_size=(gh, gw))
+                b_blend = 0.65 * b_avg + 0.35 * b_max
+                n_t = F.interpolate(b_blend, size=(H, W), mode="nearest")[0, 0]
+                # Quantize disparity to multiples of block_size so blocks stay solid without internal cracks
+                w_hw = torch.round((n_t * float(max_disparity_px)) / float(block_size)).to(torch.long) * block_size
+            else:
+                w_hw = torch.round(n_t * float(max_disparity_px)).to(torch.long)
             dx = -w_hw.reshape(n_pix)
             fdx = px + dx
             valid = (fdx >= 0) & (fdx < W)

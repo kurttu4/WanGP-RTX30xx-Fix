@@ -95,6 +95,14 @@ class StereoGraftBridge(SimpleScaleSuffixMixin):
     MIN_WINDOW_FRAMES = TEMPORAL_STRIDE + 1
     WINDOW_SIZE_VALUES = tuple(range(MIN_WINDOW_FRAMES, MAX_WINDOW_FRAMES + 1, TEMPORAL_STRIDE))
     WINDOW_OVERLAP_VALUES = tuple(range(1, MAX_WINDOW_FRAMES, TEMPORAL_STRIDE))
+    WARP_GRID_CHOICES = (
+        ("1 px (Pixel-Accurate)", 1),
+        ("4 px (Fine Blocks)", 4),
+        ("8 px (Smooth Blocks)", 8),
+        ("16 px (Medium Blocks)", 16),
+        ("32 px (Classic LTX Latent)", 32),
+    )
+    WARP_GRID_VALUES = {1, 4, 8, 16, 32}
 
     def __init__(self, server_config: dict[str, Any], files_locator):
         self.server_config = server_config
@@ -105,9 +113,9 @@ class StereoGraftBridge(SimpleScaleSuffixMixin):
         return {
             "window_size": DEFAULT_WINDOW_FRAMES,
             "window_overlap": WINDOW_OVERLAP_FRAMES,
+            "warp_grid_size": 1,
             "save_depth_video": False,
             "soft_seam_blend": True,
-            "pixel_accurate_warp": True,
         }
 
     @classmethod
@@ -123,13 +131,20 @@ class StereoGraftBridge(SimpleScaleSuffixMixin):
             ov = int(normalized["window_overlap"])
         except (TypeError, ValueError):
             ov = WINDOW_OVERLAP_FRAMES
+        try:
+            wg = int(normalized.get("warp_grid_size", 1))
+        except (TypeError, ValueError):
+            wg = 1
+        if "warp_grid_size" not in (config or {}) and "pixel_accurate_warp" in (config or {}):
+            wg = 1 if bool(config.get("pixel_accurate_warp")) else 32
         normalized["window_size"] = ws if ws in cls.WINDOW_SIZE_VALUES else DEFAULT_WINDOW_FRAMES
         normalized["window_overlap"] = ov if ov in cls.WINDOW_OVERLAP_VALUES else WINDOW_OVERLAP_FRAMES
         if normalized["window_overlap"] >= normalized["window_size"]:
             normalized["window_overlap"] = max(1, normalized["window_size"] - TEMPORAL_STRIDE)
+        normalized["warp_grid_size"] = wg if wg in cls.WARP_GRID_VALUES else 1
         normalized["save_depth_video"] = bool(normalized.get("save_depth_video", False))
         normalized["soft_seam_blend"] = bool(normalized.get("soft_seam_blend", True))
-        normalized["pixel_accurate_warp"] = bool(normalized.get("pixel_accurate_warp", True))
+        normalized.pop("pixel_accurate_warp", None)
         return normalized
 
     def config(self) -> dict[str, Any]:
@@ -159,10 +174,11 @@ class StereoGraftBridge(SimpleScaleSuffixMixin):
                     interactive=not lock_config,
                 )
             with gr.Row():
-                pixel_accurate_warp = gr.Checkbox(
-                    value=bool(config.get("pixel_accurate_warp", True)),
-                    label="Pixel-Accurate 1x1 Warp (Recommended)",
-                    info="Warps at exact 1x1 pixel precision using Depth Anything and uses LTX-2 only to inpaint disocclusion holes (eliminates 32x32 block seams, bent doorframes, and ghost elbows). Uncheck for classic 32x32 latent-block StereoGraft.",
+                warp_grid_size = gr.Dropdown(
+                    choices=list(self.WARP_GRID_CHOICES),
+                    value=int(config.get("warp_grid_size", 1)),
+                    label="StereoGraft Warp Grid Size (px)",
+                    info="1 px = exact pixel-accurate warp; 4 / 8 / 16 px = coherent mini-blocks (smoother on hair/edges); 32 px = classic LTX latent-cell StereoGraft.",
                     interactive=not lock_config,
                 )
             with gr.Row():
@@ -187,7 +203,7 @@ class StereoGraftBridge(SimpleScaleSuffixMixin):
         return [
             ("window_size", window_size),
             ("window_overlap", window_overlap),
-            ("pixel_accurate_warp", pixel_accurate_warp),
+            ("warp_grid_size", warp_grid_size),
             ("save_depth_video", save_depth_video),
             ("soft_seam_blend", soft_seam_blend),
         ]
@@ -328,7 +344,7 @@ class StereoGraftBridge(SimpleScaleSuffixMixin):
             window_overlap=int(cfg.get("window_overlap", WINDOW_OVERLAP_FRAMES)),
             save_depth_video=bool(cfg.get("save_depth_video", False)),
             soft_seam_blend=bool(cfg.get("soft_seam_blend", True)),
-            pixel_accurate_warp=bool(cfg.get("pixel_accurate_warp", True)),
+            warp_grid_size=int(cfg.get("warp_grid_size", 1)),
             frame_offset=int(kwargs.get("frame_offset", 0) or 0),
             vae_config=int(vae_config or 0),
             vae_tile_size=vae_tile_size,

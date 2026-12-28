@@ -349,7 +349,7 @@ class StereoGraftRuntime:
         depth_mode: str,
         save_depth_video: bool,
         soft_seam_blend: bool,
-        pixel_accurate_warp: bool,
+        warp_grid_size: int,
         vae_tile_size,
         window_label: str,
         abort_callback=None,
@@ -413,12 +413,16 @@ class StereoGraftRuntime:
         if callable(abort_callback) and abort_callback():
             return None
 
-        # 2. If Pixel-Accurate 1x1 mode is active, warp in 1x1 pixel space before VAE encoding
+        # 2. If Pixel/Sub-block mode (< 32px) is active, warp in pixel space before VAE encoding
+        warp_grid_size = int(warp_grid_size)
+        pixel_accurate_warp = warp_grid_size < 32
         warped_work_cfhw = None
         holes_fhw = None
         if pixel_accurate_warp:
-            _report(progress_callback, f"{prefix}1x1 pixel depth warping")
-            warped_work_cfhw, holes_fhw = pixel_warp_video(work_cfhw, depths, float(max_disparity))
+            _report(progress_callback, f"{prefix}{warp_grid_size}x{warp_grid_size}px depth warping")
+            warped_work_cfhw, holes_fhw = pixel_warp_video(
+                work_cfhw, depths, float(max_disparity), block_size=warp_grid_size
+            )
 
         # 3. Encode prompt via Wan2GP's cached Gemma text encoder
         _report(progress_callback, f"{prefix}Encoding prompt")
@@ -696,7 +700,7 @@ class StereoGraftRuntime:
         window_overlap: int = WINDOW_OVERLAP_FRAMES,
         save_depth_video: bool = False,
         soft_seam_blend: bool = False,
-        pixel_accurate_warp: bool = True,
+        warp_grid_size: int = 1,
         frame_offset: int = 0,
         vae_config: int = 0,
         vae_tile_size=None,
@@ -742,7 +746,7 @@ class StereoGraftRuntime:
                 depth_mode=depth_mode,
                 save_depth_video=save_depth_video,
                 soft_seam_blend=soft_seam_blend,
-                pixel_accurate_warp=pixel_accurate_warp,
+                warp_grid_size=warp_grid_size,
                 vae_tile_size=vae_tile_size,
                 window_label=win_label,
                 abort_callback=abort_callback,
