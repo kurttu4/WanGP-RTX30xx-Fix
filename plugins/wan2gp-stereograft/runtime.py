@@ -290,6 +290,7 @@ class StereoGraftRuntime:
         padding: int,
         depth_mode: str,
         save_depth_video: bool,
+        soft_seam_blend: bool,
         vae_tile_size,
         window_label: str,
         abort_callback=None,
@@ -509,6 +510,7 @@ class StereoGraftRuntime:
                     k=refresh_ordinal,
                     padding=int(padding),
                     out_dtype=torch.float32,
+                    soft_blend=soft_seam_blend,
                 )
                 r_tokens = patchifier.patchify(refreshed_5d).to(device=device, dtype=torch.float32)
                 refresh_ordinal += 1
@@ -576,6 +578,7 @@ class StereoGraftRuntime:
         window_size: int = DEFAULT_WINDOW_FRAMES,
         window_overlap: int = WINDOW_OVERLAP_FRAMES,
         save_depth_video: bool = False,
+        soft_seam_blend: bool = False,
         frame_offset: int = 0,
         vae_config: int = 0,
         vae_tile_size=None,
@@ -620,6 +623,7 @@ class StereoGraftRuntime:
                 padding=padding,
                 depth_mode=depth_mode,
                 save_depth_video=save_depth_video,
+                soft_seam_blend=soft_seam_blend,
                 vae_tile_size=vae_tile_size,
                 window_label=win_label,
                 abort_callback=abort_callback,

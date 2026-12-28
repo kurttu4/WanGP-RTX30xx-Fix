@@ -252,6 +252,7 @@ def refresh(
     k: int,
     padding: int,
     out_dtype: torch.dtype,
+    soft_blend: bool = False,
 ):
     """One refresh of the donor chain."""
     x = shift_video(left_state[0].to(torch.float32), disp)[None].to(out_dtype)
@@ -280,7 +281,11 @@ def refresh(
                 int(seed) + PAD_SEED_OFFSET + REFRESH_SEED_STRIDE * int(k)
             )
             eps = torch.randn(c, n_pad, device=x.device, dtype=torch.float32, generator=gen)
-            x[0][:, extra] = (1.0 - sg) * donor[:, extra] + sg * eps
+            donor_noisy = (1.0 - sg) * donor[:, extra] + sg * eps
+            if soft_blend:
+                x[0][:, extra] = 0.5 * x[0][:, extra] + 0.5 * donor_noisy
+            else:
+                x[0][:, extra] = donor_noisy
             x = x.to(out_dtype)
     return x, info
 
