@@ -72,20 +72,6 @@ def _stereo_parameters() -> list[dict[str, Any]]:
             "required": False,
         },
         {
-            "name": "invert_iters",
-            "setting": "invert_iters",
-            "type": "integer",
-            "component": "slider",
-            "minimum": 1,
-            "maximum": 3,
-            "step": 1,
-            "default": 2,
-            "label": "Inversion Iterations",
-            "description": "Fixed-point Euler inversion iterations per step (2 is a good speed/accuracy balance).",
-            "ui": ui_targets,
-            "required": False,
-        },
-        {
             "name": "depth_mode",
             "setting": "depth_mode",
             "type": "string",
@@ -293,13 +279,15 @@ class StereoGraftBridge(SimpleScaleSuffixMixin):
         from .runtime import RUNTIME
 
         cfg = self.config()
+        steps_int = int(stereo_steps or 16)
+        inv_iters = int(invert_iters) if invert_iters else (3 if steps_int >= 50 else 2)
         return RUNTIME.convert_to_stereo(
             sample,
             prompt=prompt,
             seed=int(seed or 0),
             fps=float(fps or 24.0),
-            steps=int(stereo_steps or 16),
-            invert_iters=int(invert_iters or 2),
+            steps=steps_int,
+            invert_iters=inv_iters,
             max_disparity=float(max_disparity or 48.0),
             padding=1,
             stereo_layout=str(stereo_layout or "sbs_full"),
