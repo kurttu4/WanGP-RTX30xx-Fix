@@ -83,7 +83,9 @@ def disparity_cells(depths, latent_grid, image_width: int, max_disparity_px: flo
                 grid_max = F.adaptive_max_pool2d(t, output_size=(h_lat, w_lat))[0, 0]
                 bin_grids.append(grid_max)
             stacked = torch.stack(bin_grids, dim=0)
-            grid = torch.quantile(stacked, 0.75, dim=0) if stacked.shape[0] > 1 else stacked[0]
+            # Temporal max ensures fast-moving hands/limbs inside an 8-frame LTX latent block
+            # are never sliced off even if they occupy a cell for only 1-2 frames.
+            grid = stacked.max(dim=0).values if stacked.shape[0] > 1 else stacked[0]
             out[fl] = grid / scale
         return out
 
@@ -116,11 +118,20 @@ def hole_mask(disp: torch.Tensor) -> torch.Tensor:
     return torch.stack(out)
 
 
-def _nearest_covered_to_the_right(hole_hw: torch.Tensor) -> torch.Tensor:
-    H, W = hole_hw.shape
-    col = torch.arange(W, device=hole_hw.device).expand(H, W)
-    cand = torch.where(hole_hw, torch.full_like(col, W), col)
-    return torch.flip(torch.cummin(torch.flip(cand, dims=[1]), dim=1).values, dims=[1])
+def _nearest_background_col(bg_valid_hw: torch.Tensor) -> torch.Tensor:
+    """Column of the nearest valid background cell in the same row (preferring right, falling back to left, or W if none)."""
+    H, W = bg_valid_hw.shape
+    device = bg_valid_hw.device
+    col = torch.arange(W, device=device).expand(H, W)
+    # Nearest valid background at or to the right
+    cand_r = torch.where(bg_valid_hw, col, torch.full_like(col, W))
+    near_r = torch.flip(torch.cummin(torch.flip(cand_r, dims=[1]), dim=1).values, dims=[1])
+    # Nearest valid background to the left (fallback when only foreground sits to the right)
+    cand_l = torch.where(bg_valid_hw, col, torch.full_like(col, -1))
+    near_l = torch.cummax(cand_l, dim=1).values
+    has_r = near_r < W
+    has_l = near_l >= 0
+    return torch.where(has_r, near_r, torch.where(has_l, near_l, torch.full_like(col, W)))
 
 
 @torch.no_grad()
@@ -141,12 +152,19 @@ def _shift_frame(latent: torch.Tensor, w_hw: torch.Tensor, background=None, sigm
     src_of_dest = torch.zeros(n, dtype=torch.long, device=device)
     src_of_dest[e_dst[win]] = e_src[win]
 
+    # Mark destination cells that received a shifted foreground cell (dx != 0)
+    fg_dest = torch.zeros(n, dtype=torch.bool, device=device)
+    fg_win = win & (dx[valid] != 0)
+    fg_dest[e_dst[fg_win]] = True
+
     out = flat[:, src_of_dest]
     hole = ~covered
     if background is None or not bool(hole.any()):
         return out.reshape(C, H, W)
 
-    nb_col = _nearest_covered_to_the_right(hole.reshape(H, W))
+    # Fill holes ONLY from covered background cells (never copy another foreground hand/head into a hole!)
+    bg_valid_hw = (covered & ~fg_dest).reshape(H, W)
+    nb_col = _nearest_background_col(bg_valid_hw)
     rows = idx // W
     nb_flat = rows * W + nb_col.reshape(n).clamp(max=W - 1)
     has_nb = (nb_col.reshape(n) < W) & hole

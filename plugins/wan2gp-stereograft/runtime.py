@@ -89,7 +89,7 @@ def _build_debug_depth_and_warp_cfhw(
     Right: source video shifted by exact 32x32 LTX latent cells with hole fill,
            tinted red on holes H and yellow on right boundary padding.
     """
-    from .core import _destinations, _nearest_covered_to_the_right
+    from .core import _destinations, _nearest_background_col
 
     with torch.device("cpu"):
         # 1. Left panel: grayscale depth
@@ -130,6 +130,9 @@ def _build_debug_depth_and_warp_cfhw(
             win = key == best[e_dst]
             src_of_dest = torch.zeros(n, dtype=torch.long, device="cpu")
             src_of_dest[e_dst[win]] = e_src[win]
+            fg_dest = torch.zeros(n, dtype=torch.bool, device="cpu")
+            fg_win = win & (dx[valid] != 0)
+            fg_dest[e_dst[fg_win]] = True
 
             # Rearrange frame (3, h_lat*cell_h, w_lat*cell_w) -> (3, cell_h, cell_w, n)
             frame = work_cfhw[:, p].cpu()
@@ -138,7 +141,8 @@ def _build_debug_depth_and_warp_cfhw(
 
             hole_1d = ~covered
             if bool(hole_1d.any()):
-                nb_col = _nearest_covered_to_the_right(hole_1d.reshape(h_lat, w_lat))
+                bg_valid_hw = (covered & ~fg_dest).reshape(h_lat, w_lat)
+                nb_col = _nearest_background_col(bg_valid_hw)
                 rows = idx // w_lat
                 nb_flat = rows * w_lat + nb_col.reshape(n).clamp(max=w_lat - 1)
                 has_nb = (nb_col.reshape(n) < w_lat) & hole_1d
