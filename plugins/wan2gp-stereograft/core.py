@@ -73,15 +73,17 @@ def disparity_cells(depths, latent_grid, image_width: int, max_disparity_px: flo
                 end_i = min(n_pix - 1, int(round(c + half_bin)))
                 idx_range = list(range(start_i, end_i + 1))
 
-            # Per-cell max pooling over each frame in the bin, then temporal quantile
-            # so moving foreground edges stay cleanly covered without leaving half-cut edges behind.
+            # Blend avg + max per 32x32 cell: shifts real foreground borders (>=23% coverage)
+            # cleanly with the subject, without letting a tiny 2px elbow/fingertip graze
+            # drag straight background geometry (doorframes, lamps) sideways.
             bin_grids = []
             for pi in idx_range:
                 n = normalize_depth(depths[pi], lo, hi)
                 disp_px = np.ascontiguousarray(n * float(max_disparity_px), dtype=np.float32)
                 t = torch.from_numpy(disp_px)[None, None]
                 grid_max = F.adaptive_max_pool2d(t, output_size=(h_lat, w_lat))[0, 0]
-                bin_grids.append(grid_max)
+                grid_avg = F.adaptive_avg_pool2d(t, output_size=(h_lat, w_lat))[0, 0]
+                bin_grids.append(0.65 * grid_avg + 0.35 * grid_max)
             stacked = torch.stack(bin_grids, dim=0)
             # Temporal max ensures fast-moving hands/limbs inside an 8-frame LTX latent block
             # are never sliced off even if they occupy a cell for only 1-2 frames.
