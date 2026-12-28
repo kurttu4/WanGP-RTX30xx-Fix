@@ -2,9 +2,13 @@
 from __future__ import annotations
 
 import gc
+import os
+import sys
+import time
 from dataclasses import replace
 from typing import Any
 
+import numpy as np
 import torch
 import torch.nn.functional as F
 from tqdm import tqdm
@@ -13,7 +17,7 @@ from shared.utils import offload_registry
 from shared.utils.phase_progress import control_video_encoding
 
 from .core import branch as donor_branch
-from .core import build_v2s_schedule, compose_stereo, disparity_cells
+from .core import build_v2s_schedule, clip_depth_range, compose_stereo, disparity_cells, normalize_depth
 from .core import refresh as donor_refresh
 from .depth import estimate_inverse_depth
 
@@ -69,6 +73,61 @@ def crossfade_frames(previous: torch.Tensor, current: torch.Tensor) -> torch.Ten
         .view(1, -1, 1, 1)
     )
     return previous.float().lerp_(current.float(), weights).round_().to(previous.dtype)
+
+
+def _depths_to_uint8_cfhw(depths: list[np.ndarray], orig_frames: int, orig_h: int, orig_w: int) -> torch.Tensor:
+    lo, hi = clip_depth_range(depths)
+    frames = []
+    for i in range(min(orig_frames, len(depths))):
+        n = normalize_depth(depths[i], lo, hi)
+        frames.append((n * 255.0).round().clip(0, 255).astype(np.uint8))
+    arr = np.stack(frames, axis=0)  # (F, H, W)
+    t = torch.from_numpy(arr).unsqueeze(1).repeat(1, 3, 1, 1)  # (F, 3, H, W)
+    if t.shape[-2:] != (orig_h, orig_w):
+        t = (
+            F.interpolate(t.float(), size=(orig_h, orig_w), mode="bilinear", align_corners=False)
+            .round()
+            .clamp(0, 255)
+            .to(torch.uint8)
+        )
+    return t.permute(1, 0, 2, 3).contiguous()  # (3, F, H, W)
+
+
+def _save_depth_video_mp4(depth_cfhw: torch.Tensor, fps: float, frame_offset: int = 0) -> str | None:
+    try:
+        wgp = sys.modules.get("wgp")
+        save_dir = None
+        if wgp is not None and hasattr(wgp, "server_config"):
+            save_dir = wgp.server_config.get("save_path") or wgp.server_config.get("output_dir")
+        if not save_dir:
+            save_dir = os.path.join(os.getcwd(), "outputs")
+        os.makedirs(save_dir, exist_ok=True)
+        stamp = time.strftime("%Y%m%d_%H%M%S")
+        suffix = f"_f{int(frame_offset)}" if frame_offset else ""
+        out_path = os.path.join(save_dir, f"stereograft_depth_{stamp}{suffix}.mp4")
+        frames_fhwc = depth_cfhw.permute(1, 2, 3, 0).detach().cpu().numpy()
+        try:
+            import imageio
+
+            with imageio.get_writer(out_path, fps=float(fps or 24.0), codec="libx264", quality=8) as writer:
+                for frame in frames_fhwc:
+                    writer.append_data(frame)
+        except Exception:
+            import cv2
+
+            h, w = frames_fhwc.shape[1], frames_fhwc.shape[2]
+            fourcc = cv2.VideoWriter_fourcc(*"mp4v")
+            vw = cv2.VideoWriter(out_path, fourcc, float(fps or 24.0), (w, h))
+            try:
+                for frame in frames_fhwc:
+                    vw.write(cv2.cvtColor(frame, cv2.COLOR_RGB2BGR))
+            finally:
+                vw.release()
+        print(f"[StereoGraft] Saved processed depth video: {out_path}")
+        return out_path
+    except Exception as exc:
+        print(f"[StereoGraft] Failed to save depth video: {exc}")
+        return None
 
 
 def _build_sigmas(steps: int, latent_5d: torch.Tensor, device: torch.device) -> torch.Tensor:
@@ -143,11 +202,12 @@ class StereoGraftRuntime:
         max_disparity: float,
         padding: int,
         depth_mode: str,
+        save_depth_video: bool,
         vae_tile_size,
         window_label: str,
         abort_callback=None,
         progress_callback=None,
-    ) -> torch.Tensor | None:
+    ) -> tuple[torch.Tensor | None, torch.Tensor | None]:
         from models.ltx2.ltx2 import _build_tiling_config
         from models.ltx2.ltx_core.model.video_vae import (
             decode_video_to_tensor as vae_decode_video_to_tensor,
@@ -239,6 +299,7 @@ class StereoGraftRuntime:
         # 4. Disparity grid on latent cells
         _, _, f_lat, h_lat, w_lat = x0_5d.shape
         disp = disparity_cells(depths, (f_lat, h_lat, w_lat), work_w, float(max_disparity))
+        depth_cfhw = _depths_to_uint8_cfhw(depths, orig_frames, orig_h, orig_w) if save_depth_video else None
         del depths
 
         # 5. Prepare LTX-2 patchifier, VideoLatentTools, sigmas, schedule
@@ -405,7 +466,7 @@ class StereoGraftRuntime:
                 .permute(1, 0, 2, 3)
                 .contiguous()
             )
-        return right_cfhw
+        return right_cfhw, depth_cfhw
 
     @torch.inference_mode()
     def convert_to_stereo(
@@ -423,6 +484,8 @@ class StereoGraftRuntime:
         depth_mode: str = "auto",
         window_size: int = DEFAULT_WINDOW_FRAMES,
         window_overlap: int = WINDOW_OVERLAP_FRAMES,
+        save_depth_video: bool = False,
+        frame_offset: int = 0,
         vae_config: int = 0,
         vae_tile_size=None,
         abort_callback=None,
@@ -448,13 +511,14 @@ class StereoGraftRuntime:
 
         starts = window_starts(frame_count, window_size, window_overlap)
         right_full: torch.Tensor | None = None
+        depth_full: torch.Tensor | None = None
 
         for idx, start in enumerate(tqdm(starts, desc="StereoGraft windows", unit="window"), start=1):
             if callable(abort_callback) and abort_callback():
                 return None, None
             stop = min(start + window_size, frame_count)
             win_label = f"Window {idx}/{len(starts)}" if len(starts) > 1 else ""
-            right_win = self._process_window(
+            res = self._process_window(
                 left_uint8[:, start:stop],
                 prompt=prompt,
                 seed=seed,
@@ -464,13 +528,15 @@ class StereoGraftRuntime:
                 max_disparity=max_disparity,
                 padding=padding,
                 depth_mode=depth_mode,
+                save_depth_video=save_depth_video,
                 vae_tile_size=vae_tile_size,
                 window_label=win_label,
                 abort_callback=abort_callback,
                 progress_callback=progress_callback,
             )
-            if right_win is None:
+            if res is None or res[0] is None:
                 return None, None
+            right_win, depth_win = res
             right_win = right_win.cpu()
             if right_full is None:
                 right_full = right_win.new_empty((3, frame_count, height, width))
@@ -483,6 +549,25 @@ class StereoGraftRuntime:
                     )
                 right_full[:, start + ov : stop].copy_(right_win[:, ov:])
             del right_win
+
+            if save_depth_video and depth_win is not None:
+                depth_win = depth_win.cpu()
+                if depth_full is None:
+                    depth_full = depth_win.new_empty((3, frame_count, height, width))
+                    depth_full[:, :stop].copy_(depth_win)
+                else:
+                    ov = min(window_overlap, int(depth_win.shape[1]))
+                    if ov > 0:
+                        depth_full[:, start : start + ov].copy_(
+                            crossfade_frames(depth_full[:, start : start + ov], depth_win[:, :ov])
+                        )
+                    depth_full[:, start + ov : stop].copy_(depth_win[:, ov:])
+                del depth_win
+
+        if save_depth_video and depth_full is not None:
+            _report(progress_callback, "Saving processed depth video")
+            _save_depth_video_mp4(depth_full, fps=fps, frame_offset=frame_offset)
+            del depth_full
 
         _report(progress_callback, "Composing stereo output")
         stereo_out = compose_stereo(left_uint8, right_full, stereo_layout)

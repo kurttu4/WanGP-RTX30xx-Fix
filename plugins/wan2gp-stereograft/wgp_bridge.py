@@ -105,6 +105,7 @@ class StereoGraftBridge(SimpleScaleSuffixMixin):
         return {
             "window_size": DEFAULT_WINDOW_FRAMES,
             "window_overlap": WINDOW_OVERLAP_FRAMES,
+            "save_depth_video": False,
         }
 
     @classmethod
@@ -124,6 +125,7 @@ class StereoGraftBridge(SimpleScaleSuffixMixin):
         normalized["window_overlap"] = ov if ov in cls.WINDOW_OVERLAP_VALUES else WINDOW_OVERLAP_FRAMES
         if normalized["window_overlap"] >= normalized["window_size"]:
             normalized["window_overlap"] = max(1, normalized["window_size"] - TEMPORAL_STRIDE)
+        normalized["save_depth_video"] = bool(normalized.get("save_depth_video", False))
         return normalized
 
     def config(self) -> dict[str, Any]:
@@ -152,13 +154,24 @@ class StereoGraftBridge(SimpleScaleSuffixMixin):
                     info="Frames crossfaded between consecutive windows.",
                     interactive=not lock_config,
                 )
+            with gr.Row():
+                save_depth_video = gr.Checkbox(
+                    value=bool(config.get("save_depth_video", False)),
+                    label="Save Processed Depth Video",
+                    info="Saves the normalized grayscale depth map video (.mp4) alongside your outputs for inspection or reuse.",
+                    interactive=not lock_config,
+                )
 
         def _update_ov(new_ws, cur_ov):
             maximum = max(1, int(new_ws) - TEMPORAL_STRIDE)
             return gr.update(maximum=maximum, value=min(int(cur_ov), maximum))
 
         window_size.change(_update_ov, inputs=[window_size, window_overlap], outputs=window_overlap)
-        return [("window_size", window_size), ("window_overlap", window_overlap)]
+        return [
+            ("window_size", window_size),
+            ("window_overlap", window_overlap),
+            ("save_depth_video", save_depth_video),
+        ]
 
     @classmethod
     def query_upsampler_def(cls) -> dict[str, Any]:
@@ -294,6 +307,8 @@ class StereoGraftBridge(SimpleScaleSuffixMixin):
             depth_mode=str(depth_mode or "auto"),
             window_size=int(cfg.get("window_size", DEFAULT_WINDOW_FRAMES)),
             window_overlap=int(cfg.get("window_overlap", WINDOW_OVERLAP_FRAMES)),
+            save_depth_video=bool(cfg.get("save_depth_video", False)),
+            frame_offset=int(kwargs.get("frame_offset", 0) or 0),
             vae_config=int(vae_config or 0),
             vae_tile_size=vae_tile_size,
             abort_callback=abort_callback,
