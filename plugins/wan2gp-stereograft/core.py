@@ -467,18 +467,36 @@ def pixel_warp_video(
             else:
                 clean_hole_hw = real_hole_hw
 
-            # Step C: Fill real disocclusion holes from nearest covered background pixel in the same row
+            # Step C: Fill real disocclusion holes from nearest covered background pixel in the same row;
+            # for right-edge border holes (nothing covered to the right), mirror horizontally instead of
+            # repeating 1 pixel (which caused horizontal color streaks along the right frame edge).
             if bool(clean_hole_hw.any()):
                 fg_thresh = max(2.0, float(max_disparity_px) * 0.45)
                 bg_valid_hw = (~clean_hole_hw) & (disp_hw < fg_thresh)
                 row_has_bg = bg_valid_hw.any(dim=1, keepdim=True)
                 bg_valid_hw = torch.where(row_has_bg, bg_valid_hw, ~clean_hole_hw)
-                nb_col = _nearest_background_col(bg_valid_hw)
-                nb_flat = py * W + nb_col.reshape(n_pix).clamp(max=W - 1)
+
+                col_grid = torch.arange(W, dtype=torch.long).expand(H, W)
+                cand_r = torch.where(bg_valid_hw, col_grid, torch.full_like(col_grid, W))
+                near_r = torch.flip(torch.cummin(torch.flip(cand_r, dims=[1]), dim=1).values, dims=[1])
+                cand_l = torch.where(~clean_hole_hw, col_grid, torch.full_like(col_grid, -1))
+                near_l = torch.cummax(cand_l, dim=1).values
+
                 hole_1d = clean_hole_hw.reshape(n_pix)
-                has_nb = (nb_col.reshape(n_pix) < W) & hole_1d
-                if bool(has_nb.any()):
-                    shifted_flat[:, has_nb] = shifted_flat[:, nb_flat[has_nb]]
+                nr_1d = near_r.reshape(n_pix)
+                nl_1d = near_l.reshape(n_pix)
+                has_r = (nr_1d < W) & hole_1d
+                right_edge = (nr_1d >= W) & (nl_1d >= 0) & hole_1d
+
+                if bool(has_r.any()):
+                    nb_flat = py[has_r] * W + nr_1d[has_r]
+                    shifted_flat[:, has_r] = shifted_flat[:, nb_flat]
+                if bool(right_edge.any()):
+                    # Mirror across the last covered column to avoid 1-pixel horizontal streaking
+                    last_x = nl_1d[right_edge]
+                    mirror_x = (2 * last_x - px[right_edge]).clamp(0, W - 1)
+                    nb_flat = py[right_edge] * W + mirror_x
+                    shifted_flat[:, right_edge] = shifted_flat[:, nb_flat]
 
             warped_out[:, f] = shifted_flat.reshape(3, H, W)
             holes_out[f] = clean_hole_hw

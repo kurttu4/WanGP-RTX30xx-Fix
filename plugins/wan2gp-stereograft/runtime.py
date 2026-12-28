@@ -429,13 +429,33 @@ class StereoGraftRuntime:
         clean_prompt = str(prompt or "").strip() or "a natural video scene, sharp focus, realistic motion"
         text_encoder = pipeline._get_model("text_encoder")
         feature_extractor, video_connector, audio_connector = resolve_text_connectors(text_encoder, None)
-        encode_fn = lambda prompts: postprocess_text_embeddings(
-            encode_text(text_encoder, prompts=prompts),
-            feature_extractor,
-            video_connector,
-            audio_connector,
-        )
-        contexts = pipeline.text_encoder_cache.encode(encode_fn, [clean_prompt], device=device, parallel=True)
+
+        def _safe_encode_prompts(prompts):
+            lm = getattr(getattr(text_encoder, "model", None), "model", getattr(text_encoder, "model", None))
+            emb = getattr(lm, "embed_tokens", None) if lm is not None else None
+            orig_fwd = getattr(lm, "forward", None) if lm is not None else None
+            if lm is not None and emb is not None and callable(orig_fwd):
+                def _aligned_lm_fwd(*a, _orig=orig_fwd, _emb=emb, **kw):
+                    w_dev = getattr(getattr(_emb, "weight", None), "device", None)
+                    if w_dev is not None:
+                        a = tuple(t.to(w_dev) if torch.is_tensor(t) and t.device != w_dev else t for t in a)
+                        for k in ("input_ids", "attention_mask", "position_ids"):
+                            if k in kw and torch.is_tensor(kw[k]) and kw[k].device != w_dev:
+                                kw[k] = kw[k].to(w_dev)
+                    return _orig(*a, **kw)
+                lm.forward = _aligned_lm_fwd
+            try:
+                return postprocess_text_embeddings(
+                    encode_text(text_encoder, prompts=prompts),
+                    feature_extractor,
+                    video_connector,
+                    audio_connector,
+                )
+            finally:
+                if lm is not None and orig_fwd is not None:
+                    lm.forward = orig_fwd
+
+        contexts = pipeline.text_encoder_cache.encode(_safe_encode_prompts, [clean_prompt], device=device, parallel=True)
         video_context, _ = contexts[0]
         del text_encoder, contexts
         cleanup_memory()
