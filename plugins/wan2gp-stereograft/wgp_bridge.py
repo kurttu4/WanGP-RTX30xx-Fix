@@ -15,7 +15,7 @@ from postprocessing.spatial_upsamplers import (
 )
 
 from .core import STEREO_LAYOUTS
-from .depth import DEPTH_MODES
+from .depth import DEPTH_MODES, DEPTH_MODE_VALUES
 from .runtime import (
     DEFAULT_WINDOW_FRAMES,
     MAX_WINDOW_FRAMES,
@@ -26,6 +26,13 @@ from .runtime import (
 )
 
 DEFAULT_PROMPT = "a natural video scene, sharp focus, realistic motion"
+WARP_GRID_CHOICES = (
+    ("1 px (Pixel-Accurate)", "1"),
+    ("4 px (Fine Blocks)", "4"),
+    ("8 px (Smooth Blocks)", "8"),
+    ("16 px (Medium Blocks)", "16"),
+    ("32 px (Classic LTX Latent)", "32"),
+)
 
 
 def _stereo_parameters() -> list[dict[str, Any]]:
@@ -53,7 +60,7 @@ def _stereo_parameters() -> list[dict[str, Any]]:
             "step": 4,
             "default": 32,
             "label": "Stereo Strength (Max Disparity px)",
-            "description": "Maximum horizontal shift in pixels for the nearest objects. 32 is the paper default (1 LTX cell); 48-64 for stronger 3D on wide shots.",
+            "description": "Maximum horizontal shift in pixels for the nearest objects. 32 is the paper default; 48-64 for stronger 3D on wide shots.",
             "ui": ui_targets,
             "required": False,
         },
@@ -67,19 +74,19 @@ def _stereo_parameters() -> list[dict[str, Any]]:
             "step": 2,
             "default": 16,
             "label": "Euler Steps",
-            "description": "16-24 is fast for distilled models; 50-100 matches the paper quality (slower).",
+            "description": "12-16 is fast for distilled models (8-11 right-eye steps); 50-100 matches full paper inversion.",
             "ui": ui_targets,
             "required": False,
         },
         {
-            "name": "depth_mode",
-            "setting": "depth_mode",
+            "name": "warp_grid_size",
+            "setting": "warp_grid_size",
             "type": "string",
             "component": "dropdown",
-            "choices": list(DEPTH_MODES),
-            "default": "auto",
-            "label": "Depth Estimator",
-            "description": "Auto uses Depth Anything V3 if downloaded, otherwise built-in Depth Anything V2 ViT-L.",
+            "choices": list(WARP_GRID_CHOICES),
+            "default": "1",
+            "label": "Warp Grid Size (px)",
+            "description": "1 px = exact pixel-accurate warp; 4/8/16 px = coherent mini-blocks (smoother on hair/edges); 32 px = classic LTX latent blocks.",
             "ui": ui_targets,
             "required": False,
         },
@@ -95,14 +102,6 @@ class StereoGraftBridge(SimpleScaleSuffixMixin):
     MIN_WINDOW_FRAMES = TEMPORAL_STRIDE + 1
     WINDOW_SIZE_VALUES = tuple(range(MIN_WINDOW_FRAMES, MAX_WINDOW_FRAMES + 1, TEMPORAL_STRIDE))
     WINDOW_OVERLAP_VALUES = tuple(range(1, MAX_WINDOW_FRAMES, TEMPORAL_STRIDE))
-    WARP_GRID_CHOICES = (
-        ("1 px (Pixel-Accurate)", 1),
-        ("4 px (Fine Blocks)", 4),
-        ("8 px (Smooth Blocks)", 8),
-        ("16 px (Medium Blocks)", 16),
-        ("32 px (Classic LTX Latent)", 32),
-    )
-    WARP_GRID_VALUES = {1, 4, 8, 16, 32}
 
     def __init__(self, server_config: dict[str, Any], files_locator):
         self.server_config = server_config
@@ -113,7 +112,7 @@ class StereoGraftBridge(SimpleScaleSuffixMixin):
         return {
             "window_size": DEFAULT_WINDOW_FRAMES,
             "window_overlap": WINDOW_OVERLAP_FRAMES,
-            "warp_grid_size": 1,
+            "depth_mode": "auto",
             "save_depth_video": False,
             "soft_seam_blend": True,
         }
@@ -131,20 +130,16 @@ class StereoGraftBridge(SimpleScaleSuffixMixin):
             ov = int(normalized["window_overlap"])
         except (TypeError, ValueError):
             ov = WINDOW_OVERLAP_FRAMES
-        try:
-            wg = int(normalized.get("warp_grid_size", 1))
-        except (TypeError, ValueError):
-            wg = 1
-        if "warp_grid_size" not in (config or {}) and "pixel_accurate_warp" in (config or {}):
-            wg = 1 if bool(config.get("pixel_accurate_warp")) else 32
+        dm = str(normalized.get("depth_mode", "auto") or "auto").strip().lower()
         normalized["window_size"] = ws if ws in cls.WINDOW_SIZE_VALUES else DEFAULT_WINDOW_FRAMES
         normalized["window_overlap"] = ov if ov in cls.WINDOW_OVERLAP_VALUES else WINDOW_OVERLAP_FRAMES
         if normalized["window_overlap"] >= normalized["window_size"]:
             normalized["window_overlap"] = max(1, normalized["window_size"] - TEMPORAL_STRIDE)
-        normalized["warp_grid_size"] = wg if wg in cls.WARP_GRID_VALUES else 1
+        normalized["depth_mode"] = dm if dm in DEPTH_MODE_VALUES else "auto"
         normalized["save_depth_video"] = bool(normalized.get("save_depth_video", False))
         normalized["soft_seam_blend"] = bool(normalized.get("soft_seam_blend", True))
         normalized.pop("pixel_accurate_warp", None)
+        normalized.pop("warp_grid_size", None)
         return normalized
 
     def config(self) -> dict[str, Any]:
@@ -161,7 +156,7 @@ class StereoGraftBridge(SimpleScaleSuffixMixin):
                     value=config["window_size"],
                     step=TEMPORAL_STRIDE,
                     label="StereoGraft Window Size (Frames)",
-                    info="Frames per StereoGraft window (49 recommended for 12 GB VRAM).",
+                    info="Max chunk size in frames (49 recommended for 12 GB VRAM).",
                     interactive=not lock_config,
                 )
                 window_overlap = gr.Slider(
@@ -174,11 +169,11 @@ class StereoGraftBridge(SimpleScaleSuffixMixin):
                     interactive=not lock_config,
                 )
             with gr.Row():
-                warp_grid_size = gr.Dropdown(
-                    choices=list(self.WARP_GRID_CHOICES),
-                    value=int(config.get("warp_grid_size", 1)),
-                    label="StereoGraft Warp Grid Size (px)",
-                    info="1 px = exact pixel-accurate warp; 4 / 8 / 16 px = coherent mini-blocks (smoother on hair/edges); 32 px = classic LTX latent-cell StereoGraft.",
+                depth_mode = gr.Dropdown(
+                    choices=list(DEPTH_MODES),
+                    value=str(config.get("depth_mode", "auto") or "auto"),
+                    label="StereoGraft Depth Estimator",
+                    info="Auto uses Depth Anything V3 Large if downloaded, otherwise built-in Depth Anything V2 ViT-L.",
                     interactive=not lock_config,
                 )
             with gr.Row():
@@ -203,7 +198,7 @@ class StereoGraftBridge(SimpleScaleSuffixMixin):
         return [
             ("window_size", window_size),
             ("window_overlap", window_overlap),
-            ("warp_grid_size", warp_grid_size),
+            ("depth_mode", depth_mode),
             ("save_depth_video", save_depth_video),
             ("soft_seam_blend", soft_seam_blend),
         ]
@@ -309,10 +304,11 @@ class StereoGraftBridge(SimpleScaleSuffixMixin):
         fps=24.0,
         prompt="",
         stereo_layout="sbs_full",
-        max_disparity=48,
+        max_disparity=32,
         stereo_steps=16,
         invert_iters=2,
-        depth_mode="auto",
+        warp_grid_size="1",
+        depth_mode=None,
         still_image=False,
         abort_callback=None,
         progress_callback=None,
@@ -329,6 +325,11 @@ class StereoGraftBridge(SimpleScaleSuffixMixin):
         cfg = self.config()
         steps_int = int(stereo_steps or 16)
         inv_iters = int(invert_iters) if invert_iters else (3 if steps_int >= 50 else 2)
+        try:
+            grid_px = int(str(warp_grid_size or "1").strip())
+        except (TypeError, ValueError):
+            grid_px = 1
+        resolved_depth = str(depth_mode or cfg.get("depth_mode", "auto") or "auto")
         return RUNTIME.convert_to_stereo(
             sample,
             prompt=prompt,
@@ -336,15 +337,15 @@ class StereoGraftBridge(SimpleScaleSuffixMixin):
             fps=float(fps or 24.0),
             steps=steps_int,
             invert_iters=inv_iters,
-            max_disparity=float(max_disparity or 48.0),
+            max_disparity=float(max_disparity or 32.0),
             padding=1,
             stereo_layout=str(stereo_layout or "sbs_full"),
-            depth_mode=str(depth_mode or "auto"),
+            depth_mode=resolved_depth,
             window_size=int(cfg.get("window_size", DEFAULT_WINDOW_FRAMES)),
             window_overlap=int(cfg.get("window_overlap", WINDOW_OVERLAP_FRAMES)),
             save_depth_video=bool(cfg.get("save_depth_video", False)),
             soft_seam_blend=bool(cfg.get("soft_seam_blend", True)),
-            warp_grid_size=int(cfg.get("warp_grid_size", 1)),
+            warp_grid_size=grid_px,
             frame_offset=int(kwargs.get("frame_offset", 0) or 0),
             vae_config=int(vae_config or 0),
             vae_tile_size=vae_tile_size,
