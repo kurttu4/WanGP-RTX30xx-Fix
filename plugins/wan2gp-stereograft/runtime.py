@@ -112,7 +112,7 @@ def _build_debug_depth_and_warp_cfhw(
         cell_h, cell_w = work_h // h_lat, work_w // w_lat
         w_cells = shift_cells(disp.cpu())
         holes_all = hole_mask(disp.cpu())
-        pad_all = pad_right(holes_all, padding) if padding > 0 else torch.zeros_like(holes_all)
+        pad_all = pad_right(holes_all, padding, disp=disp.cpu()) if padding > 0 else torch.zeros_like(holes_all)
 
         warped_frames = []
         for p in range(n_out):

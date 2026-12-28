@@ -182,12 +182,29 @@ def shift_video(latent: torch.Tensor, disp: torch.Tensor, background=None, sigma
     return out
 
 
-def pad_right(hole: torch.Tensor, cells: int) -> torch.Tensor:
+def foreground_dest_mask(disp: torch.Tensor) -> torch.Tensor:
+    """Right-view cells covered by a shifted foreground cell (w > 0). (F, H, W) bool."""
+    w = shift_cells(disp)
+    out = []
+    for f in range(int(w.shape[0])):
+        H, W = int(w.shape[1]), int(w.shape[2])
+        _, dx, valid, fdest = _destinations(w[f])
+        fg = torch.zeros(H * W, dtype=torch.bool, device=w.device)
+        fg_valid = valid & (dx != 0)
+        fg[fdest[fg_valid]] = True
+        out.append(fg.reshape(H, W))
+    return torch.stack(out)
+
+
+def pad_right(hole: torch.Tensor, cells: int, disp: torch.Tensor | None = None) -> torch.Tensor:
     h = hole.bool()
     ext = h.clone()
     for d in range(1, int(cells) + 1):
         ext[..., d:] |= h[..., :-d]
-    return ext & ~h
+    pad = ext & ~h
+    if disp is not None:
+        pad = pad & ~foreground_dest_mask(disp.to(h.device))
+    return pad
 
 
 @torch.no_grad()
@@ -234,7 +251,7 @@ def refresh(
     x = x.to(out_dtype)
 
     if padding > 0:
-        extra = pad_right(hole, padding)
+        extra = pad_right(hole, padding, disp=disp)
         n_pad = int(extra.sum())
         info["n_pad"] = n_pad
         if n_pad:
