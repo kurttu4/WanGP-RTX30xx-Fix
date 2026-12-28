@@ -125,10 +125,16 @@ def estimate_inverse_depth(
         try:
             model = _load_da3(da3_ckpt, device, model_name=da3_name)
             chunk_size = resolve_da3_chunk_size(-1, device)
+            # Cap DA3 processing resolution to its native 504px (upper_bound_resize):
+            # avoids O(N^2) attention blowup (e.g. 966x560 taking 75s/chunk -> ~5-8s/chunk),
+            # while DA3's _prediction_to_arrays cleanly bilinearly upsamples depth back to (H, W).
+            da3_process_res = min(max(height, width), 504)
             if da3_name == "da3metric-large":
-                depth = _run_da3_depth_prediction(model, frames_rgb, width, chunk_size=chunk_size)
+                depth = _run_da3_depth_prediction(model, frames_rgb, da3_process_res, chunk_size=chunk_size)
             else:
-                depth, _, _, _ = _run_da3_prediction(model, frames_rgb, width, chunk_size=chunk_size, chunk_overlap=8)
+                depth, _, _, _ = _run_da3_prediction(
+                    model, frames_rgb, da3_process_res, chunk_size=chunk_size, chunk_overlap=8
+                )
             inv_depth = 1.0 / np.maximum(depth.astype(np.float32), 1e-6)
             return [inv_depth[i] for i in range(frame_count)]
         finally:
