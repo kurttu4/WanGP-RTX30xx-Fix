@@ -78,21 +78,31 @@ def estimate_inverse_depth(
         elif da3_metric_path:
             use_da3, da3_ckpt, da3_name = True, da3_metric_path, "da3metric-large"
         else:
-            # Try downloading DA3 metric large via Wan2GP's download def if available, else fall back to DA2
+            # Auto-download multi-view DA3 Large (bf16) from DeepBeepMeep/Wan2.1 into Wan2GP ckpts/depth/
             try:
-                from preprocessing.depth_anything_v3.assets import query_download_def
+                from huggingface_hub import hf_hub_download
                 from shared.utils import files_locator as fl
-                import sys
 
-                wgp = sys.modules.get("wgp")
-                if wgp is not None:
-                    ddef = query_download_def()
-                    if callable(progress_callback):
-                        progress_callback("Downloading Depth Anything V3...")
-                    wgp.process_files_def([ddef])
-                    da3_metric_path = _locate_optional_file("depth/depth_anything_v3_metric_large_bf16.safetensors")
-                    if da3_metric_path:
-                        use_da3, da3_ckpt, da3_name = True, da3_metric_path, "da3metric-large"
+                target_root = None
+                try:
+                    roots = fl.get_checkpoints_paths()
+                    if roots:
+                        target_root = roots[0]
+                except Exception:
+                    pass
+                if not target_root:
+                    target_root = os.path.join(os.getcwd(), "ckpts")
+                os.makedirs(os.path.join(target_root, "depth"), exist_ok=True)
+                if callable(progress_callback):
+                    progress_callback("Downloading Depth Anything V3 Large (bf16)...")
+                print("[StereoGraft] Downloading Depth Anything V3 Large (depth_anything_v3_vitl_bf16.safetensors)...")
+                downloaded = hf_hub_download(
+                    repo_id="DeepBeepMeep/Wan2.1",
+                    filename="depth/depth_anything_v3_vitl_bf16.safetensors",
+                    local_dir=target_root,
+                )
+                if downloaded and os.path.isfile(downloaded):
+                    use_da3, da3_ckpt, da3_name = True, downloaded, "da3-large"
             except Exception as exc:
                 print(f"[StereoGraft] Depth Anything V3 unavailable ({exc}), falling back to Depth Anything V2.")
     elif mode == "auto":
