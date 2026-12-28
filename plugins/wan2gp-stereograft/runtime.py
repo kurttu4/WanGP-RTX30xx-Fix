@@ -51,6 +51,8 @@ FAKE_MODEL_TYPES = {
     "stereograft_ltx23": "stereograft_ltx23",
     "stereograft_ltx25": "stereograft_ltx25",
 }
+INPAINT_LORA_FILENAME = "ltx-2.3-22b-ic-lora-in-outpainting-0.9.safetensors"
+INPAINT_LORA_URL = f"https://huggingface.co/DeepBeepMeep/LTX-2/resolve/main/{INPAINT_LORA_FILENAME}"
 
 
 def _report(progress_callback, phase: str, current: int | None = None, total: int | None = None, unit: str | None = None):
@@ -292,6 +294,7 @@ class StereoGraftRuntime:
         self.variant: str | None = None
         self.model: Any = None
         self.offloadobj: Any = None
+        self._loaded_inpaint_lora: str | None = None
 
     def load(self, variant: str) -> None:
         if self.model is not None and self.variant == variant:
@@ -318,11 +321,80 @@ class StereoGraftRuntime:
             self.release()
             raise
 
+    def _resolve_inpaint_lora_path(self, progress_callback=None) -> str | None:
+        # 1. Check Wan2GP checkpoints (user already has ckpts/ltx-2.3-22b-ic-lora-in-outpainting-0.9.safetensors)
+        try:
+            from shared.utils import files_locator as fl
+
+            found = fl.locate_file(INPAINT_LORA_FILENAME, error_if_none=False)
+            if found and os.path.isfile(found):
+                return found
+        except Exception:
+            pass
+        # 2. Check Wan2GP loras/ltx2 folder
+        wgp = sys.modules.get("wgp")
+        if wgp is not None and self.variant in MODEL_TYPES:
+            try:
+                lora_dir = wgp.get_lora_dir(MODEL_TYPES[self.variant])
+                candidate = wgp.get_lora_local_path(lora_dir, INPAINT_LORA_URL)
+                if candidate and os.path.isfile(candidate):
+                    return candidate
+                os.makedirs(lora_dir, exist_ok=True)
+                _report(progress_callback, "Downloading LTX In-Outpainting IC-LoRA...")
+                print(f"[StereoGraft] Downloading {INPAINT_LORA_FILENAME}...")
+                wgp.download_file(INPAINT_LORA_URL, candidate)
+                if os.path.isfile(candidate):
+                    return candidate
+            except Exception as exc:
+                print(f"[StereoGraft] Could not download/locate in-outpainting LoRA: {exc}")
+        return None
+
+    def _ensure_inpaint_lora(self, enable: bool, progress_callback=None) -> str | None:
+        if not enable:
+            if self._loaded_inpaint_lora is not None:
+                try:
+                    from mmgp import offload
+
+                    transformer, _ = self.model.get_trans_lora()
+                    offload.load_loras_into_model(transformer, [], [], activate_all_loras=False)
+                except Exception:
+                    pass
+                self._loaded_inpaint_lora = None
+            return None
+
+        lora_path = self._resolve_inpaint_lora_path(progress_callback=progress_callback)
+        if not lora_path:
+            return None
+        if self._loaded_inpaint_lora == lora_path:
+            return lora_path
+
+        import wgp
+        from mmgp import offload
+
+        transformer, _ = self.model.get_trans_lora()
+        offload.load_loras_into_model(
+            transformer,
+            [lora_path],
+            [1.0],
+            activate_all_loras=True,
+            preprocess_sd=wgp.get_loras_preprocessor(transformer, FAKE_MODEL_TYPES[self.variant]),
+            pinnedLora=False,
+            maxReservedLoras=wgp.server_config.get("max_reserved_loras", -1),
+            split_linear_modules_map=getattr(transformer, "split_linear_modules_map", None),
+        )
+        if getattr(transformer, "_loras_errors", None):
+            errs = ", ".join(msg for _, msg in transformer._loras_errors)
+            print(f"[StereoGraft] Warning loading in-outpainting LoRA: {errs}")
+            return None
+        self._loaded_inpaint_lora = lora_path
+        print(f"[StereoGraft] Loaded context-aware In-Outpainting IC-LoRA: {os.path.basename(lora_path)}")
+        return lora_path
+
     def release(self) -> None:
         if self.offloadobj is not None:
             offload_registry.unregister_offloadobj(RUNTIME_NAME, self.offloadobj)
             self.offloadobj.release()
-        self.variant = self.model = self.offloadobj = None
+        self.variant = self.model = self.offloadobj = self._loaded_inpaint_lora = None
         gc.collect()
         if torch.cuda.is_available():
             torch.cuda.empty_cache()
@@ -334,7 +406,7 @@ class StereoGraftRuntime:
             vae_config, device_memory, mixed_precision, output_height=output_height, output_width=output_width
         )
 
-    @torch.inference_mode()
+    @torch.no_grad()
     def _process_window(
         self,
         window_cfhw: torch.Tensor,
@@ -350,6 +422,7 @@ class StereoGraftRuntime:
         save_depth_video: bool,
         soft_seam_blend: bool,
         warp_grid_size: int,
+        use_inpaint_lora: bool,
         vae_tile_size,
         window_label: str,
         abort_callback=None,
@@ -413,7 +486,7 @@ class StereoGraftRuntime:
         if callable(abort_callback) and abort_callback():
             return None
 
-        # 2. If Pixel/Sub-block mode (< 32px) is active, warp in pixel space before VAE encoding
+        # 2. If Pixel/Sub-block mode (< 32px) is active, warp in pixel space before VAE/inpainting
         warp_grid_size = int(warp_grid_size)
         pixel_accurate_warp = warp_grid_size < 32
         warped_work_cfhw = None
@@ -423,6 +496,112 @@ class StereoGraftRuntime:
             warped_work_cfhw, holes_fhw = pixel_warp_video(
                 work_cfhw, depths, float(max_disparity), block_size=warp_grid_size
             )
+
+        # 2b. Native Context-Aware LTX In-Outpainting IC-LoRA path (8 distilled steps + 7-level Laplacian Blend!)
+        if pixel_accurate_warp and use_inpaint_lora:
+            inpaint_lora_path = self._ensure_inpaint_lora(True, progress_callback=progress_callback)
+            if inpaint_lora_path:
+                depth_cfhw = (
+                    _build_debug_pixel_warp_cfhw(warped_work_cfhw, depths, holes_fhw, orig_frames, orig_h, orig_w)
+                    if save_depth_video
+                    else None
+                )
+                del depths
+                if callable(abort_callback) and abort_callback():
+                    return None
+
+                clean_prompt = str(prompt or "").strip() or "seamless natural background continuation, straight architectural lines, consistent lighting and realistic motion"
+                inpaint_steps = max(8, min(int(steps or 8), 24))
+
+                def _status_cb(phase, pfx=prefix):
+                    _report(progress_callback, f"{pfx}{phase}")
+
+                def _step_cb(step_idx=-1, _latent=None, _force_refresh=False, read_state=False, **kwargs):
+                    if callable(abort_callback) and abort_callback():
+                        self.model._interrupt = True
+                        return
+                    if read_state:
+                        return
+                    tot = kwargs.get("override_num_inference_steps", inpaint_steps)
+                    _report(progress_callback, f"{prefix}Context-Aware In-Outpainting", int(step_idx) + 1, tot, "step")
+
+                _step_cb.checkpoint = lambda: _step_cb(read_state=True)
+                self.model._interrupt = False
+
+                # Protect Gemma4 embed_tokens against mmgp mixed CPU/CUDA device mismatch
+                te_obj = pipeline._get_model("text_encoder")
+                lm = getattr(getattr(te_obj, "model", None), "model", getattr(te_obj, "model", None))
+                emb = getattr(lm, "embed_tokens", None) if lm is not None else None
+                orig_lm_fwd = getattr(lm, "forward", None) if lm is not None else None
+                if lm is not None and emb is not None and callable(orig_lm_fwd):
+                    def _aligned_lm_fwd(*a, _orig=orig_lm_fwd, _emb=emb, **kw):
+                        w_dev = getattr(getattr(_emb, "weight", None), "device", None)
+                        if w_dev is not None:
+                            a = tuple(t.to(w_dev) if torch.is_tensor(t) and t.device != w_dev else t for t in a)
+                            for k in ("input_ids", "attention_mask", "position_ids"):
+                                if k in kw and torch.is_tensor(kw[k]) and kw[k].device != w_dev:
+                                    kw[k] = kw[k].to(w_dev)
+                        return _orig(*a, **kw)
+                    lm.forward = _aligned_lm_fwd
+
+                try:
+                    # Mask: (1, F, H, W) uint8 (255 = hole to context-inpaint, 0 = preserve sharp warped pixels)
+                    mask_1fhw = holes_fhw.unsqueeze(0).to(torch.uint8).mul(255).cpu().contiguous()
+                    gen_res = self.model.generate(
+                        input_prompt=clean_prompt,
+                        sampling_steps=inpaint_steps,
+                        guide_scale=1.0,
+                        guide_phases=1,
+                        input_frames=warped_work_cfhw.cpu().contiguous(),
+                        input_masks=mask_1fhw,
+                        video_prompt_type="VGMA",
+                        denoising_strength=1.0,
+                        masking_strength=0.0,
+                        loras_selected=[inpaint_lora_path],
+                        sample_solver="distilled_8_steps_ancestral" if self.variant == "stereograft_ltx25" else "",
+                        frame_num=work_frames,
+                        height=work_h,
+                        width=work_w,
+                        fps=float(fps),
+                        seed=int(seed),
+                        VAE_tile_size=vae_tile_size,
+                        callback=_step_cb,
+                        set_progress_status=_status_cb,
+                    )
+                finally:
+                    if lm is not None and orig_lm_fwd is not None:
+                        lm.forward = orig_lm_fwd
+                    del te_obj
+
+                if gen_res is None or not isinstance(gen_res, dict) or gen_res.get("x") is None:
+                    return None
+                right_cfhw = gen_res["x"][:, :orig_frames].detach().cpu()
+                if right_cfhw.dtype != torch.uint8:
+                    rf = right_cfhw.float()
+                    if rf.min() < -0.1:
+                        rf = (rf.clamp(-1.0, 1.0) + 1.0) * 127.5
+                    elif rf.max() <= 1.05:
+                        rf = rf.clamp(0.0, 1.0) * 255.0
+                    right_cfhw = rf.round().clamp(0, 255).to(torch.uint8)
+                if right_cfhw.shape[-2:] != (orig_h, orig_w):
+                    right_cfhw = (
+                        F.interpolate(
+                            right_cfhw.permute(1, 0, 2, 3).float(),
+                            size=(orig_h, orig_w),
+                            mode="bilinear",
+                            align_corners=False,
+                            antialias=True,
+                        )
+                        .round()
+                        .clamp(0, 255)
+                        .to(torch.uint8)
+                        .permute(1, 0, 2, 3)
+                        .contiguous()
+                    )
+                return right_cfhw.contiguous(), depth_cfhw
+        else:
+            # Ensure in-outpainting LoRA is deactivated if running classic 32x32 latent StereoGraft
+            self._ensure_inpaint_lora(False)
 
         # 3. Encode prompt via Wan2GP's cached Gemma text encoder
         _report(progress_callback, f"{prefix}Encoding prompt")
@@ -702,7 +881,7 @@ class StereoGraftRuntime:
             )
         return right_cfhw, depth_cfhw
 
-    @torch.inference_mode()
+    @torch.no_grad()
     def convert_to_stereo(
         self,
         sample: torch.Tensor,
@@ -721,6 +900,7 @@ class StereoGraftRuntime:
         save_depth_video: bool = False,
         soft_seam_blend: bool = False,
         warp_grid_size: int = 1,
+        use_inpaint_lora: bool = True,
         frame_offset: int = 0,
         vae_config: int = 0,
         vae_tile_size=None,
@@ -767,6 +947,7 @@ class StereoGraftRuntime:
                 save_depth_video=save_depth_video,
                 soft_seam_blend=soft_seam_blend,
                 warp_grid_size=warp_grid_size,
+                use_inpaint_lora=use_inpaint_lora,
                 vae_tile_size=vae_tile_size,
                 window_label=win_label,
                 abort_callback=abort_callback,

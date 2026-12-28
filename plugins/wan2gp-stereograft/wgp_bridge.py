@@ -113,6 +113,7 @@ class StereoGraftBridge(SimpleScaleSuffixMixin):
             "window_size": DEFAULT_WINDOW_FRAMES,
             "window_overlap": WINDOW_OVERLAP_FRAMES,
             "depth_mode": "auto",
+            "use_inpaint_lora": True,
             "save_depth_video": False,
             "soft_seam_blend": True,
         }
@@ -136,6 +137,7 @@ class StereoGraftBridge(SimpleScaleSuffixMixin):
         if normalized["window_overlap"] >= normalized["window_size"]:
             normalized["window_overlap"] = max(1, normalized["window_size"] - TEMPORAL_STRIDE)
         normalized["depth_mode"] = dm if dm in DEPTH_MODE_VALUES else "auto"
+        normalized["use_inpaint_lora"] = bool(normalized.get("use_inpaint_lora", True))
         normalized["save_depth_video"] = bool(normalized.get("save_depth_video", False))
         normalized["soft_seam_blend"] = bool(normalized.get("soft_seam_blend", True))
         normalized.pop("pixel_accurate_warp", None)
@@ -176,6 +178,12 @@ class StereoGraftBridge(SimpleScaleSuffixMixin):
                     info="Auto uses Depth Anything V3 Large if downloaded, otherwise built-in Depth Anything V2 ViT-L.",
                     interactive=not lock_config,
                 )
+                use_inpaint_lora = gr.Checkbox(
+                    value=bool(config.get("use_inpaint_lora", True)),
+                    label="Context-Aware In-Outpainting IC-LoRA (Recommended)",
+                    info="Uses LTX In-Outpainting IC-LoRA + 7-level Laplacian Pyramid Blend to invent missing backgrounds (doorframes, walls, frame edges) from scene context in 8 steps.",
+                    interactive=not lock_config,
+                )
             with gr.Row():
                 save_depth_video = gr.Checkbox(
                     value=bool(config.get("save_depth_video", False)),
@@ -186,7 +194,7 @@ class StereoGraftBridge(SimpleScaleSuffixMixin):
                 soft_seam_blend = gr.Checkbox(
                     value=bool(config.get("soft_seam_blend", True)),
                     label="Soft Seam Blend (Feathering)",
-                    info="Feathers hole boundaries smoothly between warped pixels and LTX-2 inpainting.",
+                    info="Feathers hole boundaries smoothly (used when In-Outpainting IC-LoRA is disabled or in 32px mode).",
                     interactive=not lock_config,
                 )
 
@@ -199,6 +207,7 @@ class StereoGraftBridge(SimpleScaleSuffixMixin):
             ("window_size", window_size),
             ("window_overlap", window_overlap),
             ("depth_mode", depth_mode),
+            ("use_inpaint_lora", use_inpaint_lora),
             ("save_depth_video", save_depth_video),
             ("soft_seam_blend", soft_seam_blend),
         ]
@@ -346,6 +355,7 @@ class StereoGraftBridge(SimpleScaleSuffixMixin):
             save_depth_video=bool(cfg.get("save_depth_video", False)),
             soft_seam_blend=bool(cfg.get("soft_seam_blend", True)),
             warp_grid_size=grid_px,
+            use_inpaint_lora=bool(cfg.get("use_inpaint_lora", True)),
             frame_offset=int(kwargs.get("frame_offset", 0) or 0),
             vae_config=int(vae_config or 0),
             vae_tile_size=vae_tile_size,
