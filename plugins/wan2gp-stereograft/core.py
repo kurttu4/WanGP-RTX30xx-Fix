@@ -385,30 +385,70 @@ def _pixel_warp_video_on_device(
             if n_t.shape != (H, W):
                 n_t = F.interpolate(n_t[None, None], size=(H, W), mode="bilinear", align_corners=False)[0, 0]
 
-            if block_size > 1:
-                # Smooth noisy depth edges WITHOUT creating jagged square saw-tooth staircases on diagonal limbs:
-                # morphological closing+opening (max/min pool) preserves crisp curved silhouettes cleanly.
-                t4 = n_t[None, None]
-                closed = -F.max_pool2d(
-                    -F.max_pool2d(t4, kernel_size=k_block, stride=1, padding=pad_k),
-                    kernel_size=k_block,
-                    stride=1,
-                    padding=pad_k,
-                )
-                n_t = (0.5 * t4 + 0.5 * closed)[0, 0]
+            frame_chw = video_cfhw[:, f].to(device=dev)
 
+            # RGB-Guided Depth Edge Snap along steep cliffs (horizontal & vertical):
+            # Depth Anything ViT patches often blur or erode silhouette boundaries by 1-3px.
+            # On the LEFT edge of a person, eroded/soft depth causes inner foreground pixels
+            # (higher disparity) to overtake the leftmost 1-3px of the arm/leg/head and slice
+            # them off! Snapping cliff-adjacent depth pixels to the color-matching side aligns
+            # depth precisely to the true RGB silhouette on BOTH left and right edges.
+            if H >= 8 and W >= 8:
+                rgb_f = frame_chw.float()  # (3, H, W)
+                cliff_n = max(4.0, float(max_disparity_px) * 0.20) / max(float(max_disparity_px), 1.0)
+                for rad in (2, 1):
+                    # Horizontal snap (fixes left-edge slicing and right-edge halo/bites)
+                    n_pad = F.pad(n_t[None, None], (rad, rad, 0, 0), mode="replicate")[0, 0]
+                    r_pad = F.pad(rgb_f[None], (rad, rad, 0, 0), mode="replicate")[0]
+                    d_l = n_pad[:, :-2 * rad]
+                    d_r = n_pad[:, 2 * rad:]
+                    rgb_l = r_pad[:, :, :-2 * rad]
+                    rgb_r = r_pad[:, :, 2 * rad:]
+                    is_cliff = (d_r - d_l).abs() >= cliff_n
+                    contrast = (rgb_r - rgb_l).abs().mean(dim=0) >= 16.0
+                    dist_l = (rgb_f - rgb_l).abs().mean(dim=0)
+                    dist_r = (rgb_f - rgb_r).abs().mean(dim=0)
+                    active = is_cliff & contrast
+                    snap_r = active & (dist_r * 1.25 < dist_l)
+                    snap_l = active & (dist_l * 1.25 < dist_r)
+                    n_t = torch.where(snap_r, d_r, torch.where(snap_l, d_l, n_t))
+
+                    # Vertical snap (aligns top of hair & shoulders to true RGB silhouette)
+                    n_pad_v = F.pad(n_t[None, None], (0, 0, rad, rad), mode="replicate")[0, 0]
+                    r_pad_v = F.pad(rgb_f[None], (0, 0, rad, rad), mode="replicate")[0]
+                    d_u = n_pad_v[:-2 * rad, :]
+                    d_d = n_pad_v[2 * rad:, :]
+                    rgb_u = r_pad_v[:, :-2 * rad, :]
+                    rgb_d = r_pad_v[:, 2 * rad:, :]
+                    is_cliff_v = (d_d - d_u).abs() >= cliff_n
+                    contrast_v = (rgb_d - rgb_u).abs().mean(dim=0) >= 16.0
+                    dist_u = (rgb_f - rgb_u).abs().mean(dim=0)
+                    dist_d = (rgb_f - rgb_d).abs().mean(dim=0)
+                    active_v = is_cliff_v & contrast_v
+                    snap_d = active_v & (dist_d * 1.25 < dist_u)
+                    snap_u = active_v & (dist_u * 1.25 < dist_d)
+                    n_t = torch.where(snap_d, d_d, torch.where(snap_u, d_u, n_t))
+
+            # Keep 1px-accurate smooth depth for foreground warping so block_size > 1 NEVER
+            # creates jagged square staircases or bites pixels out of the person's body!
+            # (block_size 4/8/16 quantizes the background disocclusion mask onto a real B×B grid
+            # strictly on the background side in Step B below.)
             w_hw = torch.round(n_t * float(max_disparity_px)).to(torch.long)
 
-            # Drop "flying" anti-aliased depth-cliff pixels (mixed half-skin / half-wall ramp pixels)
-            # so they don't leave a dark/fuzzy fringe hanging off the right edge of arms/elbows.
+            # Drop ONLY true 2D "flying" mid-cliff pixels floating in mid-air between foreground and
+            # background (both horizontal cliffs like ear/arm AND vertical cliffs like top of hair/shoulders),
+            # while NEVER chewing into solid foreground rim pixels (ear, jaw, cheek, hair body).
             w_f = w_hw.float()
-            diff_l = torch.zeros_like(w_f)
-            diff_r = torch.zeros_like(w_f)
-            diff_l[:, 1:] = (w_f[:, 1:] - w_f[:, :-1]).abs()
-            diff_r[:, :-1] = (w_f[:, :-1] - w_f[:, 1:]).abs()
-            max_diff = torch.maximum(diff_l, diff_r)
-            local_max_w = F.max_pool2d(w_f[None, None], kernel_size=(1, 5), stride=1, padding=(0, 2))[0, 0]
-            flying_hw = (max_diff >= cliff_thresh) & (w_f < local_max_w - 2.0)
+            local_max_w = F.max_pool2d(w_f[None, None], kernel_size=5, stride=1, padding=2)[0, 0]
+            local_min_w = -F.max_pool2d(-w_f[None, None], kernel_size=5, stride=1, padding=2)[0, 0]
+            local_span = local_max_w - local_min_w
+            cliff_span_thresh = max(6.0, float(max_disparity_px) * 0.25)
+            fg_keep_margin = max(3.0, float(max_disparity_px) * 0.15)
+            flying_hw = (
+                (local_span >= cliff_span_thresh)
+                & (w_f < local_max_w - fg_keep_margin)
+                & (w_f > local_min_w + 1.5)
+            )
 
             dx = -w_hw.reshape(n_pix)
             fdx = px + dx
@@ -429,8 +469,61 @@ def _pixel_warp_video_on_device(
             disp_dest = torch.zeros(n_pix, dtype=torch.long, device=dev)
             disp_dest[e_dst[win]] = dx[valid][win].abs()
 
-            frame_flat = video_cfhw[:, f].to(device=dev).reshape(3, n_pix)
+            frame_flat = frame_chw.reshape(3, n_pix)
             shifted_flat = frame_flat[:, src_of_dest].clone()
+
+            # 1D Continuous Surface Span Splatting (strictly on smooth non-cliff surfaces):
+            # When a curved foreground surface (pants, arm, face, chin) steps down smoothly by 1-2px
+            # (1 <= dw <= 2, local_span <= 4), point splatting leaves 1-2px gaps where the distant
+            # background wall pokes straight through the person as bright diagonal streaks.
+            # Requiring local_span <= 4 guarantees we NEVER stretch hair/ear/shoulder pixels across
+            # a blurred depth cliff into a disocclusion hole!
+            if W >= 2:
+                w0_hw = w_hw[:, :-1]
+                w1_hw = w_hw[:, 1:]
+                dw_hw = w0_hw - w1_hw
+                fly_pair = flying_hw[:, :-1] | flying_hw[:, 1:]
+                smooth_pair = (local_span[:, :-1] <= 4.0) & (local_span[:, 1:] <= 4.0)
+                cont_hw = (dw_hw >= 1) & (dw_hw <= 2) & (~fly_pair) & smooth_pair
+                if bool(cont_hw.any()):
+                    col0 = col_grid[:, :-1]
+                    row0 = torch.arange(H, dtype=torch.long, device=dev).unsqueeze(1).expand(H, W - 1)
+                    x0_hw = col0 - w0_hw
+                    src0_hw = row0 * W + col0
+                    src1_hw = src0_hw + 1
+                    for s in (1, 2):
+                        sel = cont_hw & (dw_hw >= s)
+                        if not bool(sel.any()):
+                            break
+                        dx_s = x0_hw[sel] + s
+                        in_b = (dx_s >= 0) & (dx_s < W)
+                        if not bool(in_b.any()):
+                            continue
+                        r_s = row0[sel][in_b]
+                        dst_s = r_s * W + dx_s[in_b]
+                        w0_s = w0_hw[sel][in_b].float()
+                        w1_s = w1_hw[sel][in_b].float()
+                        dw_s = dw_hw[sel][in_b].float()
+                        t_s = float(s) / (dw_s + 1.0)
+                        w_mid = torch.round(w0_s * (1.0 - t_s) + w1_s * t_s).to(torch.long)
+                        s0_idx = src0_hw[sel][in_b]
+                        s1_idx = src1_hw[sel][in_b]
+
+                        # Z-buffer: bridged foreground span wins if destination is uncovered OR has smaller disparity
+                        span_key = w_mid * n_pix + s0_idx
+                        span_best = torch.full((n_pix,), -1, dtype=span_key.dtype, device=dev)
+                        span_best.scatter_reduce_(0, dst_s, span_key, reduce="amax", include_self=True)
+                        s_win = (span_key == span_best[dst_s]) & ((~covered[dst_s]) | (w_mid > disp_dest[dst_s]))
+                        if bool(s_win.any()):
+                            win_dst = dst_s[s_win]
+                            win_t = t_s[s_win][None, :]
+                            rgb0 = frame_flat[:, s0_idx[s_win]].float()
+                            rgb1 = frame_flat[:, s1_idx[s_win]].float()
+                            rgb_mid = (rgb0 * (1.0 - win_t) + rgb1 * win_t).round().clamp(0.0, 255.0).to(torch.uint8)
+                            shifted_flat[:, win_dst] = rgb_mid
+                            disp_dest[win_dst] = w_mid[s_win]
+                            covered[win_dst] = True
+
             hole_hw = (~covered).reshape(H, W)
 
             # Separate real disocclusion holes (depth jumps >= 25% of max_disparity, min 6px)
@@ -485,14 +578,45 @@ def _pixel_warp_video_on_device(
                 )
                 shifted_flat[:, c_mask] = interp.round().clamp(0, 255).to(torch.uint8)
 
-            # Step B: Dilate ONLY real disocclusion holes by 2px on the background side
-            # to clean anti-aliased depth boundary halos, without touching foreground objects.
+            # Step B: Clean & optionally quantize ONLY real disocclusion holes strictly on the
+            # BACKGROUND side (ZERO pixels bitten out of the shifted foreground person!).
+            # Every hole pixel learns its true background disparity from the nearest covered pixel
+            # to its RIGHT in the same row (or 0 for right-border holes). Expanding only into
+            # covered pixels with disp <= hole_bg_disp + 2.0 guarantees foreground bodies/heads/ears
+            # are 100% protected at 1px, 4px, 8px, and 16px!
             disp_hw = disp_dest.reshape(H, W).float()
             if bool(real_hole_hw.any()):
-                dilated_real = F.max_pool2d(real_hole_hw[None, None].float(), kernel_size=5, stride=1, padding=2)[0, 0] > 0.5
-                local_min_disp = -F.max_pool2d(-disp_hw[None, None], kernel_size=5, stride=1, padding=2)[0, 0]
-                is_bg_side = (disp_hw <= local_min_disp + 1.5) | real_hole_hw
-                clean_hole_hw = real_hole_hw | (dilated_real & is_bg_side)
+                # 2px outer background cleanup (catches wispy hair/motion fringe even on grid lines)
+                dil2 = F.max_pool2d(real_hole_hw[None, None].float(), kernel_size=5, stride=1, padding=2)[0, 0] > 0.5
+                if block_size > 1:
+                    # True B×B block quantization strictly on the background side
+                    pad_h = (-H) % block_size
+                    pad_w = (-W) % block_size
+                    h4 = F.pad(dil2[None, None].float(), (0, pad_w, 0, pad_h), value=0.0)
+                    blk = F.max_pool2d(h4, kernel_size=block_size, stride=block_size)
+                    cand_hole = F.interpolate(blk, size=(H + pad_h, W + pad_w), mode="nearest")[0, 0, :H, :W] > 0.5
+                    k_bg = (block_size + 2) * 2 + 1
+                    pad_bg = block_size + 2
+                else:
+                    cand_hole = dil2
+                    k_bg = 5
+                    pad_bg = 2
+
+                # Determine true background disparity of each hole from its RIGHT covered neighbor
+                cand_r_bg = torch.where(~real_hole_hw, col_grid, w_fill)
+                near_r_bg = torch.flip(torch.cummin(torch.flip(cand_r_bg, dims=[1]), dim=1).values, dims=[1])
+                has_r_bg = near_r_bg < W
+                row_idx_hw = torch.arange(H, dtype=torch.long, device=dev).unsqueeze(1).expand(H, W)
+                r_bg_disp = torch.where(
+                    has_r_bg,
+                    disp_hw[row_idx_hw, near_r_bg.clamp(0, W - 1)],
+                    torch.zeros_like(disp_hw),
+                )
+                # Propagate the hole's background disparity to nearby candidate pixels (non-hole = +inf)
+                hole_bg_seed = torch.where(real_hole_hw, r_bg_disp, torch.full_like(disp_hw, 1e6))
+                hole_bg_disp = -F.max_pool2d(-hole_bg_seed[None, None], kernel_size=k_bg, stride=1, padding=pad_bg)[0, 0]
+                is_bg_side = (disp_hw <= hole_bg_disp + 2.0) | real_hole_hw
+                clean_hole_hw = real_hole_hw | (cand_hole & is_bg_side)
             else:
                 clean_hole_hw = real_hole_hw
 

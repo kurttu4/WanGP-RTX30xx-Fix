@@ -88,6 +88,7 @@ class StereoGraftProcessHandler:
         audio_track_no: int | None = None,
     ) -> dict:
         method = self.normalize_target_control_for_process(target_control, process_settings)
+        self.last_source_path = str(source_path or "")
         video_path = build_virtual_media_path(
             source_path,
             start_frame=start_frame,

@@ -379,6 +379,14 @@ class StereoGraftBridge(SimpleScaleSuffixMixin):
         except (TypeError, ValueError):
             grid_px = 1
         resolved_depth = str(depth_mode or cfg.get("depth_mode", "auto") or "auto")
+        source_path = str(kwargs.get("source_audio_path") or "").strip()
+        if not source_path:
+            try:
+                from .process_handler import HANDLER
+
+                source_path = str(getattr(HANDLER, "last_source_path", "") or "").strip()
+            except Exception:
+                source_path = ""
         return RUNTIME.convert_to_stereo(
             sample,
             prompt=prompt,
@@ -397,6 +405,7 @@ class StereoGraftBridge(SimpleScaleSuffixMixin):
             warp_grid_size=grid_px,
             use_inpaint_lora=bool(cfg.get("use_inpaint_lora", True)),
             extra_loras=str(extra_loras or ""),
+            source_path=source_path,
             frame_offset=int(kwargs.get("frame_offset", 0) or 0),
             vae_config=int(vae_config or 0),
             vae_tile_size=vae_tile_size,
