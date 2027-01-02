@@ -1,0 +1,1364 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>GitHub Conflict Resolver — WanGP Fork</title>
+<style>
+  :root {
+    --bg: #0d1117;
+    --panel: #161b22;
+    --panel2: #1c2128;
+    --border: #30363d;
+    --text: #e6edf3;
+    --muted: #8b949e;
+    --accent: #2f81f7;
+    --green: #238636;
+    --green-h: #2ea043;
+    --red: #da3633;
+    --yellow: #d29922;
+    --ours-bg: rgba(47, 129, 247, 0.12);
+    --ours-bd: #2f81f7;
+    --theirs-bg: rgba(46, 160, 67, 0.12);
+    --theirs-bd: #2ea043;
+    --both-bg: rgba(163, 113, 247, 0.14);
+    --both-bd: #a371f7;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+    background: var(--bg);
+    color: var(--text);
+    height: 100vh;
+    display: flex;
+    flex-direction: column;
+    overflow: hidden;
+  }
+  header {
+    background: var(--panel);
+    border-bottom: 1px solid var(--border);
+    padding: 10px 16px;
+    display: flex;
+    flex-wrap: wrap;
+    gap: 10px;
+    align-items: center;
+  }
+  .brand { font-weight: 700; font-size: 15px; margin-right: 8px; white-space: nowrap; }
+  .field { display: flex; align-items: center; gap: 6px; }
+  .field label { font-size: 12px; color: var(--muted); white-space: nowrap; }
+  input[type="text"], input[type="password"] {
+    background: var(--bg);
+    border: 1px solid var(--border);
+    color: var(--text);
+    border-radius: 6px;
+    padding: 6px 10px;
+    font-size: 13px;
+    outline: none;
+  }
+  input:focus { border-color: var(--accent); }
+  #repoInput { width: 250px; }
+  #headInput, #baseInput { width: 135px; }
+  #tokenInput { width: 200px; }
+  button {
+    background: var(--panel2);
+    color: var(--text);
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    padding: 6px 12px;
+    font-size: 13px;
+    font-weight: 500;
+    cursor: pointer;
+    transition: background 0.12s, border-color 0.12s;
+    white-space: nowrap;
+  }
+  button:hover:not(:disabled) { background: #262c36; border-color: #6e7681; }
+  button:disabled { opacity: 0.45; cursor: not-allowed; }
+  button.primary { background: var(--accent); border-color: var(--accent); color: #fff; }
+  button.primary:hover:not(:disabled) { background: #388bfd; }
+  button.success { background: var(--green); border-color: var(--green); color: #fff; }
+  button.success:hover:not(:disabled) { background: var(--green-h); }
+  button.danger { background: var(--red); border-color: var(--red); color: #fff; }
+  button.sm { padding: 4px 10px; font-size: 12px; }
+
+  .statusbar {
+    background: var(--panel2);
+    border-bottom: 1px solid var(--border);
+    padding: 6px 16px;
+    font-size: 12px;
+    color: var(--muted);
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    gap: 12px;
+  }
+  .status-ok { color: #3fb950; }
+  .status-err { color: #f85149; }
+  .status-warn { color: #d29922; }
+
+  .workspace {
+    flex: 1;
+    display: flex;
+    min-height: 0;
+  }
+  aside {
+    width: 320px;
+    min-width: 250px;
+    background: var(--panel);
+    border-right: 1px solid var(--border);
+    display: flex;
+    flex-direction: column;
+    min-height: 0;
+  }
+  .aside-header {
+    padding: 10px 12px;
+    border-bottom: 1px solid var(--border);
+    font-size: 12px;
+    font-weight: 600;
+    color: var(--muted);
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+  }
+  .file-list {
+    flex: 1;
+    overflow-y: auto;
+    padding: 6px;
+  }
+  .file-item {
+    padding: 8px 10px;
+    border-radius: 6px;
+    cursor: pointer;
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+    border: 1px solid transparent;
+    margin-bottom: 4px;
+  }
+  .file-item:hover { background: var(--panel2); }
+  .file-item.active { background: rgba(47, 129, 247, 0.14); border-color: var(--accent); }
+  .file-name { font-size: 13px; font-weight: 600; word-break: break-all; }
+  .file-dir { font-size: 11px; color: var(--muted); word-break: break-all; }
+  .file-meta { display: flex; justify-content: space-between; align-items: center; font-size: 11px; }
+  .badge {
+    padding: 1px 7px;
+    border-radius: 10px;
+    font-weight: 600;
+    font-size: 11px;
+  }
+  .badge-red { background: rgba(218, 54, 51, 0.2); color: #ff7b72; }
+  .badge-yellow { background: rgba(210, 153, 34, 0.2); color: #e3b341; }
+  .badge-green { background: rgba(46, 160, 67, 0.2); color: #3fb950; }
+
+  .aside-footer {
+    padding: 10px;
+    border-top: 1px solid var(--border);
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }
+  .manual-files {
+    width: 100%;
+    background: var(--bg);
+    color: var(--text);
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    padding: 6px;
+    font-size: 11px;
+    resize: vertical;
+    min-height: 44px;
+    font-family: ui-monospace, SFMono-Regular, Consolas, monospace;
+  }
+
+  main {
+    flex: 1;
+    display: flex;
+    flex-direction: column;
+    min-width: 0;
+    min-height: 0;
+  }
+  .editor-bar {
+    padding: 10px 16px;
+    background: var(--panel);
+    border-bottom: 1px solid var(--border);
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    gap: 10px;
+    flex-wrap: wrap;
+  }
+  .editor-title { font-weight: 600; font-size: 14px; font-family: ui-monospace, SFMono-Regular, Consolas, monospace; }
+  .editor-actions { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+
+  .conflicts-wrap {
+    flex: 1;
+    overflow-y: auto;
+    padding: 16px;
+    display: flex;
+    flex-direction: column;
+    gap: 18px;
+  }
+  .empty-state {
+    margin: auto;
+    text-align: center;
+    max-width: 520px;
+    color: var(--muted);
+    line-height: 1.6;
+  }
+  .empty-state h2 { color: var(--text); margin-bottom: 8px; }
+  .empty-state a { color: var(--accent); }
+
+  .conflict-card {
+    flex-shrink: 0;
+    background: var(--panel);
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    overflow: hidden;
+  }
+  .conflict-card.resolved { border-color: var(--green); }
+  .conflict-head {
+    padding: 8px 12px;
+    background: var(--panel2);
+    border-bottom: 1px solid var(--border);
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    gap: 8px;
+    flex-wrap: wrap;
+  }
+  .conflict-title { font-size: 13px; font-weight: 600; }
+  .conflict-btns { display: flex; gap: 6px; flex-wrap: wrap; }
+  .btn-ours.picked { background: var(--ours-bd); border-color: var(--ours-bd); color: #fff; }
+  .btn-theirs.picked { background: var(--theirs-bd); border-color: var(--theirs-bd); color: #fff; }
+  .btn-both.picked { background: var(--both-bd); border-color: var(--both-bd); color: #fff; }
+  .btn-custom.picked { background: var(--yellow); border-color: var(--yellow); color: #000; }
+
+  .ctx-block {
+    margin: 0;
+    padding: 8px 12px;
+    font-family: ui-monospace, SFMono-Regular, Consolas, monospace;
+    font-size: 12px;
+    line-height: 1.45;
+    color: var(--muted);
+    background: #0b0f14;
+    overflow-x: auto;
+    white-space: pre;
+    border-bottom: 1px solid var(--border);
+  }
+  .ctx-block.bottom { border-bottom: none; border-top: 1px solid var(--border); }
+
+  .split-grid {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+  }
+  @media (max-width: 1000px) { .split-grid { grid-template-columns: 1fr; } }
+  .pane {
+    min-width: 0;
+    display: flex;
+    flex-direction: column;
+  }
+  .pane.ours { border-right: 1px solid var(--border); background: var(--ours-bg); }
+  .pane.theirs { background: var(--theirs-bg); }
+  .pane-label {
+    padding: 5px 12px;
+    font-size: 11px;
+    font-weight: 700;
+    text-transform: uppercase;
+    letter-spacing: 0.4px;
+    border-bottom: 1px solid rgba(255,255,255,0.06);
+  }
+  .pane.ours .pane-label { color: #79c0ff; }
+  .pane.theirs .pane-label { color: #56d364; }
+  .code-pre {
+    margin: 0;
+    padding: 8px 0;
+    font-family: ui-monospace, SFMono-Regular, Consolas, monospace;
+    font-size: 12.5px;
+    line-height: 1.5;
+    overflow: auto;
+    max-height: 460px;
+    white-space: pre;
+    flex: 1;
+  }
+  .diff-line {
+    display: block;
+    padding: 0 12px;
+    min-height: 1.5em;
+  }
+  .diff-line.same { opacity: 0.72; }
+  .diff-line.chg-ours { background: rgba(47, 129, 247, 0.20); }
+  .diff-line.chg-theirs { background: rgba(46, 160, 67, 0.22); }
+  .diff-mark-ours {
+    background: rgba(56, 139, 253, 0.48);
+    color: #fff;
+    border-radius: 3px;
+    padding: 0 1px;
+  }
+  .diff-mark-theirs {
+    background: rgba(63, 185, 80, 0.45);
+    color: #fff;
+    border-radius: 3px;
+    padding: 0 1px;
+  }
+
+  .result-box {
+    padding: 10px 12px;
+    background: rgba(35, 134, 54, 0.08);
+    border-top: 1px solid var(--border);
+  }
+  .result-label {
+    font-size: 11px;
+    font-weight: 700;
+    color: #3fb950;
+    margin-bottom: 6px;
+    display: flex;
+    justify-content: space-between;
+  }
+  .result-editor {
+    width: 100%;
+    min-height: 90px;
+    background: var(--bg);
+    color: var(--text);
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    padding: 8px 10px;
+    font-family: ui-monospace, SFMono-Regular, Consolas, monospace;
+    font-size: 12.5px;
+    line-height: 1.45;
+    resize: vertical;
+    tab-size: 4;
+  }
+  .result-editor:focus { border-color: var(--green-h); outline: none; }
+  .repo-link {
+    color: var(--muted);
+    text-decoration: none;
+    font-size: 13px;
+    padding: 4px 6px;
+    border-radius: 5px;
+    border: 1px solid var(--border);
+    background: var(--bg);
+    line-height: 1;
+  }
+  .repo-link:hover { color: var(--accent); border-color: var(--accent); }
+  .lang-btn { margin-left: auto; font-weight: 600; }
+  .credit-link { color: var(--muted); text-decoration: none; }
+  .credit-link:hover { color: var(--accent); text-decoration: underline; }
+</style>
+</head>
+<body>
+
+<header>
+  <span class="brand" style="display:inline-flex;align-items:center;gap:7px;">
+    🛠️ Conflict Resolver
+    <svg width="20" height="14" viewBox="0 0 20 14" style="border-radius:2px;box-shadow:0 0 0 1px rgba(255,255,255,0.18);flex-shrink:0;" aria-label="Ukraine" role="img">
+      <rect width="20" height="7" fill="#0057B7"/>
+      <rect y="7" width="20" height="7" fill="#FFD700"/>
+    </svg>
+  </span>
+  <div class="field">
+    <label id="lblRepo">Репо:</label>
+    <input id="repoInput" type="text" value="kurttu4/WanGP-RTX30xx-Fix" placeholder="owner/repo">
+    <a id="openRepoLink" class="repo-link" href="https://github.com/kurttu4/WanGP-RTX30xx-Fix" target="_blank" title="Open repository on GitHub">↗</a>
+  </div>
+  <div class="field">
+    <label id="lblBase">Base:</label>
+    <input id="baseInput" type="text" value="main">
+  </div>
+  <div class="field">
+    <label id="lblHead">Ветка:</label>
+    <input id="headInput" type="text" value="upstream-sync">
+  </div>
+  <div class="field">
+    <label id="lblToken">GitHub Token:</label>
+    <input id="tokenInput" type="password" placeholder="ghp_... / github_pat_...">
+  </div>
+  <button id="scanBtn" class="primary">🔍 Найти конфликты</button>
+  <button id="mergeBtn" class="success" disabled>🚀 Влить в main</button>
+  <button id="langBtn" class="sm lang-btn" title="Switch language">🌐 EN</button>
+</header>
+
+<div class="statusbar">
+  <span id="statusText"></span>
+  <div style="display:flex;align-items:center;gap:14px;">
+    <span id="summaryText"></span>
+    <a class="credit-link" href="https://github.com/kurttu4/WanGP-RTX30xx-Fix" target="_blank">kurttu4/WanGP-RTX30xx-Fix ↗</a>
+  </div>
+</div>
+
+<div class="workspace">
+  <aside>
+    <div class="aside-header">
+      <span id="lblFilesHeader">Файлы с конфликтами</span>
+      <span id="filesCount">0</span>
+    </div>
+    <div class="file-list" id="fileList"></div>
+    <div class="aside-footer">
+      <label id="lblManual" style="font-size:11px;color:var(--muted);">Если знаешь список файлов из лога Actions (по одному или через пробел):</label>
+      <textarea id="manualFiles" class="manual-files" placeholder="models/minimax_h3/constants.py wgp.py"></textarea>
+      <button id="loadManualBtn" class="sm">Загрузить указанные файлы</button>
+    </div>
+  </aside>
+
+  <main>
+    <div class="editor-bar" id="editorBar" style="display:none;">
+      <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;">
+        <div class="editor-title" id="activeFileTitle"></div>
+        <span id="syntaxBadge" class="badge" style="display:none;"></span>
+      </div>
+      <div class="editor-actions">
+        <button id="allOursBtn" class="sm">Все: Моё</button>
+        <button id="allTheirsBtn" class="sm">Все: Автора</button>
+        <button id="allBothBtn" class="sm">Все: Оба</button>
+        <button id="saveFileBtn" class="success" disabled>💾 Сохранить файл на GitHub</button>
+      </div>
+    </div>
+    <div class="conflicts-wrap" id="conflictsWrap"></div>
+  </main>
+</div>
+
+<script>
+const $ = id => document.getElementById(id);
+
+const I18N = {
+  ru: {
+    repo: 'Репо:',
+    base: 'Base:',
+    head: 'Ветка:',
+    token: 'GitHub Token:',
+    scan: '🔍 Найти конфликты',
+    merge: base => `🚀 Влить в ${base}`,
+    langBtn: '🌐 EN',
+    filesHeader: 'Файлы с конфликтами',
+    manualLabel: 'Если знаешь список файлов из лога Actions (по одному или через пробел):',
+    loadManual: 'Загрузить указанные файлы',
+    allOurs: 'Все: Моё',
+    allTheirs: 'Все: Автора',
+    allBoth: 'Все: Оба',
+    saveFile: '💾 Сохранить файл на GitHub',
+    savedFile: '✅ Сохранено на GitHub',
+    readyBadge: 'Готов к сохр.',
+    savedBadge: '✅ Сохранено',
+    conflictsCount: n => `Конфликтов: ${n}`,
+    savedSummary: (s, t) => `Сохранено файлов: ${s} из ${t}`,
+    initStatus: 'Введи GitHub Token (сохранится в браузере) и нажми «Найти конфликты». Можно указать любой свой репо.',
+    errRepo: 'Укажи репозиторий в формате owner/repo',
+    errToken: 'Вставь GitHub Token (Fine-grained: Contents Read & write, или Classic: repo)',
+    readingTrees: (b, h) => `Читаю дерево файлов ${b} и ${h} на GitHub...`,
+    checkingFiles: (c, t) => `Проверяю изменённые файлы (${c}/${t})...`,
+    loadingFile: (c, t, p) => `Загружаю (${c}/${t}): ${p}...`,
+    foundFiles: n => `Найдено файлов с конфликтами: ${n}`,
+    noConflictsStatus: 'Конфликтов не найдено — ветка чистая!',
+    noConflictsHtml: (h, b) => `<div class="empty-state"><h2>🎉 Конфликтов не найдено!</h2><p>В ветке <code>${h}</code> нет маркеров <code>&lt;&lt;&lt;&lt;&lt;&lt;&lt;</code>. Можно сразу вливать в <code>${b}</code>.</p></div>`,
+    emptyManual: 'Вставь хотя бы один путь к файлу.',
+    noBranchStatus: h => `✅ Ветка «${h}» не найдена — активных конфликтов нет.`,
+    noBranchHtml: (h, b) => `<div class="empty-state"><h2>✅ Конфликтов нет!</h2><p>Ветка <code>${h}</code> сейчас отсутствует в репозитории — либо автосинк прошёл без конфликтов, либо она уже влита в <code>${b}</code>.</p></div>`,
+    errBaseNotFound: (r, b) => `Репозиторий «${r}» или ветка «${b}» не найдены (проверь название и права токена).`,
+    errorPrefix: m => `Ошибка: ${m}`,
+    conflictTitle: (n, s, e) => `Конфликт #${n} (строки ${s}–${e})`,
+    btnOurs: 'Оставить МОЁ',
+    btnTheirs: 'Взять АВТОРА',
+    btnBoth: 'Объединить ОБА',
+    btnCustom: '✏️ Править вручную',
+    pickedMap: { ours: 'Выбрано: МОЁ', theirs: 'Выбрано: АВТОРА', both: 'Выбрано: ОБА', custom: 'Своя правка' },
+    paneOurs: lbl => `Твой код (${lbl})`,
+    paneTheirs: lbl => `Код автора (${lbl})`,
+    emptyPane: '(пусто)',
+    resultLabel: 'Итог (можно доправить прямо здесь):',
+    linesCount: n => `Строк: ${n}`,
+    syntaxOk: '✅ Синтаксис OK',
+    syntaxOkTitle: 'Скобки, кавычки и маркеры в порядке',
+    errMarkersLeft: 'Остались маркеры конфликта <<<<<<< / ======= / >>>>>>>',
+    errUnclosedStr: (l, q) => `Строка ${l}: незакрытая строка ${q}`,
+    errExtraClose: (l, c) => `Строка ${l}: лишняя закрывающая скобка "${c}"`,
+    errMismatchClose: (l, exp, openL, got) => `Строка ${l}: ожидалась "${exp}" (открыта на стр. ${openL}), а стоит "${got}"`,
+    errUnclosedBracket: (l, c) => `Строка ${l}: незакрытая скобка "${c}"`,
+    confirmMarkers: 'В итоговом тексте всё ещё найдены маркеры <<<<<<< или >>>>>>>. Всё равно сохранить?',
+    confirmSyntax: (p, list) => `⚠️ Найдены синтаксические ошибки в ${p}:\n\n• ${list}\n\nВсё равно сохранить на GitHub?`,
+    savingFile: (p, h) => `Сохраняю ${p} в ветку ${h}...`,
+    savedOk: (p, h) => `✅ Файл ${p} сохранён в ${h}!`,
+    saveErr: m => `Ошибка сохранения: ${m}`,
+    confirmMerge: (h, b) => `Влить ветку "${h}" в "${b}" и удалить "${h}"?`,
+    merging: (h, b) => `Вливаю ${h} → ${b}...`,
+    deletingHead: (b, h) => `Влито в ${b}! Удаляю временную ветку ${h}...`,
+    mergeDone: (h, b) => `🎉 Готово! ${h} влит в ${b} и ветка удалена.`,
+    mergeDoneHtml: (b, h) => `<div class="empty-state"><h2>🎉 Всё успешно влито в <code>${b}</code>!</h2><p>Временная ветка <code>${h}</code> удалена. Можно обновляться.</p></div>`,
+    mergeErr: m => `Ошибка слияния: ${m}`,
+    emptyHtml: () => `<div class="empty-state">
+      <h2>Решай конфликты GitHub без консоли</h2>
+      <p>1. Укажи свой репозиторий <code>owner/repo</code> (по умолчанию <code>kurttu4/WanGP-RTX30xx-Fix</code> — можно поменять на любой) и вставь GitHub Token: <a href="https://github.com/settings/personal-access-tokens/new" target="_blank">Fine-grained (Contents: Read &amp; write)</a> или <a href="https://github.com/settings/tokens/new?scopes=repo&description=GitHub%20Conflict%20Resolver" target="_blank">Classic (<b>repo</b>)</a>. Токен хранится только локально в твоём браузере.</p>
+      <p>2. Нажми <b>«🔍 Найти конфликты»</b> — покажет <b>только</b> файлы с маркерами <code>&lt;&lt;&lt;&lt;&lt;&lt;&lt;</code> в ветке <code>upstream-sync</code>.</p>
+      <p>3. Выбери по каждому блоку <b>Моё / Автора / Оба / Править</b> → проверь <code>✅ Синтаксис OK</code> → нажми <b>«💾 Сохранить файл на GitHub»</b>.</p>
+      <p>4. Когда все файлы станут зелёными — жми <b>«🚀 Влить в main»</b> (сольёт ветку и удалит временную <code>upstream-sync</code>).</p>
+    </div>`,
+  },
+  en: {
+    repo: 'Repo:',
+    base: 'Base:',
+    head: 'Branch:',
+    token: 'GitHub Token:',
+    scan: '🔍 Find Conflicts',
+    merge: base => `🚀 Merge into ${base}`,
+    langBtn: '🌐 RU',
+    filesHeader: 'Conflicting Files',
+    manualLabel: 'Or paste file paths from Actions log (space or newline separated):',
+    loadManual: 'Load specified files',
+    allOurs: 'All: Ours',
+    allTheirs: 'All: Theirs',
+    allBoth: 'All: Both',
+    saveFile: '💾 Save file to GitHub',
+    savedFile: '✅ Saved to GitHub',
+    readyBadge: 'Ready to save',
+    savedBadge: '✅ Saved',
+    conflictsCount: n => `Conflicts: ${n}`,
+    savedSummary: (s, t) => `Saved files: ${s} of ${t}`,
+    initStatus: 'Enter your GitHub Token (stored locally in browser) and click "Find Conflicts". Works with any repo.',
+    errRepo: 'Enter repository in owner/repo format',
+    errToken: 'Paste a GitHub Token (Fine-grained: Contents Read & write, or Classic: repo)',
+    readingTrees: (b, h) => `Reading file trees for ${b} and ${h} on GitHub...`,
+    checkingFiles: (c, t) => `Checking modified files (${c}/${t})...`,
+    loadingFile: (c, t, p) => `Loading (${c}/${t}): ${p}...`,
+    foundFiles: n => `Found conflicting files: ${n}`,
+    noConflictsStatus: 'No conflicts found — branch is clean!',
+    noConflictsHtml: (h, b) => `<div class="empty-state"><h2>🎉 No conflicts found!</h2><p>Branch <code>${h}</code> has no <code>&lt;&lt;&lt;&lt;&lt;&lt;&lt;</code> markers. You can merge directly into <code>${b}</code>.</p></div>`,
+    emptyManual: 'Enter at least one file path.',
+    noBranchStatus: h => `✅ Branch "${h}" not found — no active conflicts.`,
+    noBranchHtml: (h, b) => `<div class="empty-state"><h2>✅ No active conflicts!</h2><p>Branch <code>${h}</code> does not exist in this repository — either auto-sync had no conflicts, or it was already merged into <code>${b}</code>.</p></div>`,
+    errBaseNotFound: (r, b) => `Repository "${r}" or branch "${b}" not found (check the name and token permissions).`,
+    errorPrefix: m => `Error: ${m}`,
+    conflictTitle: (n, s, e) => `Conflict #${n} (lines ${s}–${e})`,
+    btnOurs: 'Keep OURS',
+    btnTheirs: 'Take THEIRS',
+    btnBoth: 'Combine BOTH',
+    btnCustom: '✏️ Edit manually',
+    pickedMap: { ours: 'Picked: OURS', theirs: 'Picked: THEIRS', both: 'Picked: BOTH', custom: 'Custom edit' },
+    paneOurs: lbl => `Your code (${lbl})`,
+    paneTheirs: lbl => `Upstream code (${lbl})`,
+    emptyPane: '(empty)',
+    resultLabel: 'Result (editable right here):',
+    linesCount: n => `Lines: ${n}`,
+    syntaxOk: '✅ Syntax OK',
+    syntaxOkTitle: 'Brackets, quotes, and conflict markers look good',
+    errMarkersLeft: 'Conflict markers <<<<<<< / ======= / >>>>>>> still present',
+    errUnclosedStr: (l, q) => `Line ${l}: unclosed string ${q}`,
+    errExtraClose: (l, c) => `Line ${l}: unexpected closing bracket "${c}"`,
+    errMismatchClose: (l, exp, openL, got) => `Line ${l}: expected "${exp}" (opened on line ${openL}), got "${got}"`,
+    errUnclosedBracket: (l, c) => `Line ${l}: unclosed bracket "${c}"`,
+    confirmMarkers: 'Conflict markers <<<<<<< or >>>>>>> are still in the result. Save anyway?',
+    confirmSyntax: (p, list) => `⚠️ Syntax errors detected in ${p}:\n\n• ${list}\n\nSave to GitHub anyway?`,
+    savingFile: (p, h) => `Saving ${p} to branch ${h}...`,
+    savedOk: (p, h) => `✅ Saved ${p} to ${h}!`,
+    saveErr: m => `Save error: ${m}`,
+    confirmMerge: (h, b) => `Merge "${h}" into "${b}" and delete "${h}"?`,
+    merging: (h, b) => `Merging ${h} → ${b}...`,
+    deletingHead: (b, h) => `Merged into ${b}! Deleting temporary branch ${h}...`,
+    mergeDone: (h, b) => `🎉 Done! Merged ${h} into ${b} and deleted branch.`,
+    mergeDoneHtml: (b, h) => `<div class="empty-state"><h2>🎉 Successfully merged into <code>${b}</code>!</h2><p>Temporary branch <code>${h}</code> has been deleted.</p></div>`,
+    mergeErr: m => `Merge error: ${m}`,
+    emptyHtml: () => `<div class="empty-state">
+      <h2>Resolve GitHub Merge Conflicts in Your Browser</h2>
+      <p>1. Set your <code>owner/repo</code> (defaults to <code>kurttu4/WanGP-RTX30xx-Fix</code> — editable for any repo) and paste a GitHub Token: <a href="https://github.com/settings/personal-access-tokens/new" target="_blank">Fine-grained (Contents: Read &amp; write)</a> or <a href="https://github.com/settings/tokens/new?scopes=repo&description=GitHub%20Conflict%20Resolver" target="_blank">Classic (<b>repo</b>)</a>. Token is saved locally in your browser only.</p>
+      <p>2. Click <b>"🔍 Find Conflicts"</b> — shows <b>only</b> files containing <code>&lt;&lt;&lt;&lt;&lt;&lt;&lt;</code> markers in <code>upstream-sync</code>.</p>
+      <p>3. Pick <b>Ours / Theirs / Both / Edit</b> for each block → verify <code>✅ Syntax OK</code> → click <b>"💾 Save file to GitHub"</b>.</p>
+      <p>4. Once all files are green — click <b>"🚀 Merge into main"</b> (merges and cleans up <code>upstream-sync</code>).</p>
+    </div>`,
+  }
+};
+
+let lang = localStorage.getItem('cr_lang') || 'en';
+if (!I18N[lang]) lang = 'en';
+const t = () => I18N[lang];
+
+const state = {
+  files: [], // { path, sha, rawText, eol, blocks: [...], saved: bool }
+  activeIdx: -1,
+};
+
+function updateRepoLink() {
+  const repo = $('repoInput').value.trim().replace(/^https?:\/\/github\.com\//, '').replace(/\/$/, '');
+  const a = $('openRepoLink');
+  a.href = repo.includes('/') ? `https://github.com/${repo}` : 'https://github.com/kurttu4/WanGP-RTX30xx-Fix';
+}
+
+function applyLang() {
+  const L = t();
+  document.documentElement.lang = lang;
+  $('lblRepo').textContent = L.repo;
+  $('lblBase').textContent = L.base;
+  $('lblHead').textContent = L.head;
+  $('lblToken').textContent = L.token;
+  $('scanBtn').textContent = L.scan;
+  $('mergeBtn').textContent = L.merge($('baseInput').value.trim() || 'main');
+  $('langBtn').textContent = L.langBtn;
+  $('lblFilesHeader').textContent = L.filesHeader;
+  $('lblManual').textContent = L.manualLabel;
+  $('loadManualBtn').textContent = L.loadManual;
+  $('allOursBtn').textContent = L.allOurs;
+  $('allTheirsBtn').textContent = L.allTheirs;
+  $('allBothBtn').textContent = L.allBoth;
+  if (state.files.length === 0) {
+    $('conflictsWrap').innerHTML = L.emptyHtml();
+    setStatus(L.initStatus);
+  } else {
+    renderFileList();
+    if (state.activeIdx >= 0) renderConflicts(state.files[state.activeIdx]);
+  }
+  updateSummary();
+}
+
+// Restore saved settings
+for (const [id, key] of [['repoInput','cr_repo'], ['baseInput','cr_base'], ['headInput','cr_head'], ['tokenInput','cr_token']]) {
+  const saved = localStorage.getItem(key);
+  if (saved) $(id).value = saved;
+  $(id).addEventListener('change', () => {
+    localStorage.setItem(key, $(id).value.trim());
+    if (id === 'repoInput') updateRepoLink();
+    if (id === 'baseInput') $('mergeBtn').textContent = t().merge($('baseInput').value.trim() || 'main');
+  });
+}
+updateRepoLink();
+$('langBtn').addEventListener('click', () => {
+  lang = lang === 'ru' ? 'en' : 'ru';
+  localStorage.setItem('cr_lang', lang);
+  applyLang();
+});
+
+function setStatus(msg, cls = '') {
+  const el = $('statusText');
+  el.textContent = msg;
+  el.className = cls;
+}
+
+function updateSummary() {
+  const total = state.files.length;
+  const saved = state.files.filter(f => f.saved).length;
+  $('filesCount').textContent = `${saved}/${total}`;
+  $('summaryText').textContent = total ? t().savedSummary(saved, total) : '';
+  $('mergeBtn').disabled = total === 0 || saved < total;
+}
+
+function getCfg() {
+  const repo = $('repoInput').value.trim().replace(/^https?:\/\/github\.com\//, '').replace(/\/$/, '');
+  const base = $('baseInput').value.trim() || 'main';
+  const head = $('headInput').value.trim() || 'upstream-sync';
+  const token = $('tokenInput').value.trim();
+  if (!repo.includes('/')) throw new Error(t().errRepo);
+  if (!token) throw new Error(t().errToken);
+  return { repo, base, head, token };
+}
+
+async function ghFetch(url, token, options = {}) {
+  const headers = {
+    'Accept': 'application/vnd.github+json',
+    'Authorization': `Bearer ${token}`,
+    ...(options.headers || {})
+  };
+  const res = await fetch(url, { ...options, headers });
+  const text = await res.text();
+  let json = null;
+  try { json = text ? JSON.parse(text) : null; } catch (_) {}
+  if (!res.ok) {
+    throw new Error(`${res.status} ${res.statusText}: ${(json && json.message) || text.slice(0, 200)}`);
+  }
+  return json;
+}
+
+function b64ToUtf8(b64) {
+  const bin = atob(b64.replace(/\n/g, ''));
+  const bytes = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+  return new TextDecoder('utf-8').decode(bytes);
+}
+
+function utf8ToB64(str) {
+  const bytes = new TextEncoder().encode(str);
+  let bin = '';
+  const chunk = 0x8000;
+  for (let i = 0; i < bytes.length; i += chunk) {
+    bin += String.fromCharCode.apply(null, bytes.subarray(i, i + chunk));
+  }
+  return btoa(bin);
+}
+
+function encodePath(path) {
+  return path.split('/').map(encodeURIComponent).join('/');
+}
+
+async function fetchFileContent(repo, head, path, token) {
+  const meta = await ghFetch(`https://api.github.com/repos/${repo}/contents/${encodePath(path)}?ref=${encodeURIComponent(head)}`, token);
+  let rawText = '';
+  if (meta.content && meta.encoding === 'base64') {
+    rawText = b64ToUtf8(meta.content);
+  } else if (meta.sha) {
+    const blob = await ghFetch(`https://api.github.com/repos/${repo}/git/blobs/${meta.sha}`, token);
+    rawText = b64ToUtf8(blob.content);
+  }
+  return { sha: meta.sha, rawText };
+}
+
+function parseConflicts(rawText) {
+  const eol = rawText.includes('\r\n') ? '\r\n' : '\n';
+  const lines = rawText.replace(/\r\n/g, '\n').split('\n');
+  const conflicts = [];
+  let i = 0;
+  while (i < lines.length) {
+    if (lines[i].startsWith('<<<<<<<')) {
+      const startLine = i;
+      const oursLabel = lines[i].slice(7).trim() || 'HEAD (моё)';
+      const ours = [];
+      i++;
+      while (i < lines.length && !lines[i].startsWith('=======')) {
+        ours.push(lines[i]);
+        i++;
+      }
+      if (i >= lines.length) break;
+      i++; // skip =======
+      const theirs = [];
+      while (i < lines.length && !lines[i].startsWith('>>>>>>>')) {
+        theirs.push(lines[i]);
+        i++;
+      }
+      if (i >= lines.length) break;
+      const theirsLabel = lines[i].slice(7).trim() || 'upstream (автор)';
+      const endLine = i;
+      conflicts.push({
+        startLine,
+        endLine,
+        oursLabel,
+        theirsLabel,
+        oursText: ours.join('\n'),
+        theirsText: theirs.join('\n'),
+        ctxBefore: lines.slice(Math.max(0, startLine - 4), startLine).join('\n'),
+        ctxAfter: lines.slice(endLine + 1, Math.min(lines.length, endLine + 5)).join('\n'),
+        choice: null, // 'ours' | 'theirs' | 'both' | 'custom'
+        resolvedText: '',
+        showEditor: false,
+      });
+    }
+    i++;
+  }
+  return { eol, lines, conflicts };
+}
+
+function buildResolvedFile(file) {
+  const out = [];
+  let cursor = 0;
+  for (const c of file.conflicts) {
+    out.push(...file.lines.slice(cursor, c.startLine));
+    if (c.resolvedText !== '') {
+      out.push(...c.resolvedText.split('\n'));
+    }
+    cursor = c.endLine + 1;
+  }
+  out.push(...file.lines.slice(cursor));
+  return out.join(file.eol);
+}
+
+async function loadFilesList(paths) {
+  const { repo, head, token } = getCfg();
+  state.files = [];
+  state.activeIdx = -1;
+  renderFileList();
+  let loaded = 0;
+  for (const path of paths) {
+    loaded++;
+    setStatus(t().loadingFile(loaded, paths.length, path));
+    const { sha, rawText } = await fetchFileContent(repo, head, path, token);
+    const parsed = parseConflicts(rawText);
+    if (parsed.conflicts.length > 0) {
+      state.files.push({
+        path,
+        sha,
+        rawText,
+        eol: parsed.eol,
+        lines: parsed.lines,
+        conflicts: parsed.conflicts,
+        saved: false,
+      });
+    }
+  }
+  renderFileList();
+  updateSummary();
+  if (state.files.length > 0) {
+    selectFile(0);
+    setStatus(t().foundFiles(state.files.length), 'status-warn');
+  } else {
+    $('editorBar').style.display = 'none';
+    $('conflictsWrap').innerHTML = t().noConflictsHtml(head, $('baseInput').value);
+    $('mergeBtn').disabled = false;
+    setStatus(t().noConflictsStatus, 'status-ok');
+  }
+}
+
+$('scanBtn').addEventListener('click', async () => {
+  try {
+    const { repo, base, head, token } = getCfg();
+    $('scanBtn').disabled = true;
+    setStatus(t().readingTrees(base, head));
+
+    let baseTree;
+    try {
+      baseTree = await ghFetch(`https://api.github.com/repos/${repo}/git/trees/${encodeURIComponent(base)}?recursive=1`, token);
+    } catch (e) {
+      if (String(e.message).startsWith('404')) throw new Error(t().errBaseNotFound(repo, base));
+      throw e;
+    }
+
+    let headTree;
+    try {
+      headTree = await ghFetch(`https://api.github.com/repos/${repo}/git/trees/${encodeURIComponent(head)}?recursive=1`, token);
+    } catch (e) {
+      if (String(e.message).startsWith('404')) {
+        state.files = [];
+        state.activeIdx = -1;
+        renderFileList();
+        updateSummary();
+        $('editorBar').style.display = 'none';
+        $('conflictsWrap').innerHTML = t().noBranchHtml(head, base);
+        setStatus(t().noBranchStatus(head), 'status-ok');
+        return;
+      }
+      throw e;
+    }
+
+    const cmp = await ghFetch(`https://api.github.com/repos/${repo}/compare/${encodeURIComponent(base)}...${encodeURIComponent(head)}`, token).catch(() => ({ files: [] }));
+
+    const baseMap = new Map();
+    for (const item of (baseTree.tree || [])) {
+      if (item.type === 'blob') baseMap.set(item.path, item.sha);
+    }
+
+    const cleanFromPatch = new Set();
+    const confirmedFromPatch = new Set();
+    for (const f of (cmp.files || [])) {
+      if (typeof f.patch === 'string') {
+        if (f.patch.includes('<<<<<<<')) confirmedFromPatch.add(f.filename);
+        else cleanFromPatch.add(f.filename);
+      }
+    }
+
+    const binaryExt = /\.(png|jpe?g|gif|webp|ico|bmp|svg|mp3|wav|ogg|mp4|webm|dll|so|pyd|exe|bin|zip|tar|gz|whl|pt|pth|safetensors|onnx|ttf|woff2?|eot|pdf)$/i;
+    const toCheck = [];
+    for (const item of (headTree.tree || [])) {
+      if (item.type !== 'blob') continue;
+      const baseSha = baseMap.get(item.path);
+      // Конфликт возможен только в файлах, которые есть в обеих ветках и изменились
+      if (!baseSha || baseSha === item.sha) continue;
+      if (binaryExt.test(item.path)) continue;
+      if (cleanFromPatch.has(item.path)) continue;
+      toCheck.push({ path: item.path, sha: item.sha, priority: confirmedFromPatch.has(item.path) ? 0 : 1 });
+    }
+    toCheck.sort((a, b) => a.priority - b.priority || a.path.localeCompare(b.path));
+
+    state.files = [];
+    state.activeIdx = -1;
+    renderFileList();
+
+    const batchSize = 10;
+    let checked = 0;
+    for (let i = 0; i < toCheck.length; i += batchSize) {
+      const batch = toCheck.slice(i, i + batchSize);
+      setStatus(t().checkingFiles(checked, toCheck.length));
+      const results = await Promise.all(batch.map(async item => {
+        try {
+          const blob = await ghFetch(`https://api.github.com/repos/${repo}/git/blobs/${item.sha}`, token);
+          const rawText = b64ToUtf8(blob.content || '');
+          if (!rawText.includes('<<<<<<<')) return null;
+          const parsed = parseConflicts(rawText);
+          if (parsed.conflicts.length === 0) return null;
+          return {
+            path: item.path,
+            sha: item.sha,
+            rawText,
+            eol: parsed.eol,
+            lines: parsed.lines,
+            conflicts: parsed.conflicts,
+            saved: false,
+          };
+        } catch (_) {
+          return null;
+        }
+      }));
+      checked += batch.length;
+      for (const r of results) {
+        if (r) state.files.push(r);
+      }
+    }
+
+    state.files.sort((a, b) => a.path.localeCompare(b.path));
+    renderFileList();
+    updateSummary();
+    if (state.files.length > 0) {
+      selectFile(0);
+      setStatus(t().foundFiles(state.files.length), 'status-warn');
+    } else {
+      $('editorBar').style.display = 'none';
+      $('conflictsWrap').innerHTML = t().noConflictsHtml(head, base);
+      $('mergeBtn').disabled = false;
+      setStatus(t().noConflictsStatus, 'status-ok');
+    }
+  } catch (err) {
+    setStatus(t().errorPrefix(err.message), 'status-err');
+  } finally {
+    $('scanBtn').disabled = false;
+  }
+});
+
+$('loadManualBtn').addEventListener('click', async () => {
+  try {
+    const raw = $('manualFiles').value.trim();
+    const paths = raw.split(/[\s,]+/).map(s => s.trim()).filter(Boolean);
+    if (!paths.length) return setStatus(t().emptyManual, 'status-warn');
+    $('loadManualBtn').disabled = true;
+    await loadFilesList(paths);
+  } catch (err) {
+    setStatus(t().errorPrefix(err.message), 'status-err');
+  } finally {
+    $('loadManualBtn').disabled = false;
+  }
+});
+
+function renderFileList() {
+  const list = $('fileList');
+  list.innerHTML = '';
+  state.files.forEach((f, idx) => {
+    const resolvedCount = f.conflicts.filter(c => c.choice !== null).length;
+    const total = f.conflicts.length;
+    const parts = f.path.split('/');
+    const name = parts.pop();
+    const dir = parts.join('/');
+
+    let badgeCls = 'badge-red', badgeTxt = `${resolvedCount}/${total}`;
+    if (f.saved) { badgeCls = 'badge-green'; badgeTxt = t().savedBadge; }
+    else if (resolvedCount === total) { badgeCls = 'badge-yellow'; badgeTxt = t().readyBadge; }
+
+    const div = document.createElement('div');
+    div.className = 'file-item' + (idx === state.activeIdx ? ' active' : '');
+    div.innerHTML = `
+      <div class="file-name">${escapeHtml(name)}</div>
+      ${dir ? `<div class="file-dir">${escapeHtml(dir)}</div>` : ''}
+      <div class="file-meta">
+        <span>${t().conflictsCount(total)}</span>
+        <span class="badge ${badgeCls}">${badgeTxt}</span>
+      </div>
+    `;
+    div.onclick = () => selectFile(idx);
+    list.appendChild(div);
+  });
+}
+
+function escapeHtml(s) {
+  return s.replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;');
+}
+
+function lcsDiff(a, b, maxOps = 40000) {
+  const n = a.length, m = b.length;
+  if (n * m > maxOps) {
+    return [
+      ...a.map(v => ({ type: 'del', val: v })),
+      ...b.map(v => ({ type: 'add', val: v })),
+    ];
+  }
+  const dp = Array.from({ length: n + 1 }, () => new Uint16Array(m + 1));
+  for (let i = n - 1; i >= 0; i--) {
+    for (let j = m - 1; j >= 0; j--) {
+      dp[i][j] = a[i] === b[j] ? dp[i + 1][j + 1] + 1 : (dp[i + 1][j] >= dp[i][j + 1] ? dp[i + 1][j] : dp[i][j + 1]);
+    }
+  }
+  const ops = [];
+  let i = 0, j = 0;
+  while (i < n && j < m) {
+    if (a[i] === b[j]) { ops.push({ type: 'eq', val: a[i] }); i++; j++; }
+    else if (dp[i + 1][j] >= dp[i][j + 1]) { ops.push({ type: 'del', val: a[i++] }); }
+    else { ops.push({ type: 'add', val: b[j++] }); }
+  }
+  while (i < n) ops.push({ type: 'del', val: a[i++] });
+  while (j < m) ops.push({ type: 'add', val: b[j++] });
+  return ops;
+}
+
+function diffInlineTokens(lineA, lineB) {
+  const tokRe = /(\s+|[()[\]{},.;:=+\-*/"'<>]+)/;
+  const tokA = lineA.split(tokRe).filter(Boolean);
+  const tokB = lineB.split(tokRe).filter(Boolean);
+  const ops = lcsDiff(tokA, tokB, 25000);
+  let htmlA = '', htmlB = '';
+  for (const op of ops) {
+    const esc = escapeHtml(op.val);
+    if (op.type === 'eq') {
+      htmlA += esc;
+      htmlB += esc;
+    } else if (op.type === 'del') {
+      htmlA += `<span class="diff-mark-ours">${esc}</span>`;
+    } else {
+      htmlB += `<span class="diff-mark-theirs">${esc}</span>`;
+    }
+  }
+  return { htmlA, htmlB };
+}
+
+function renderSideBySideDiff(oursText, theirsText) {
+  const empty = `<span class="diff-line same">${t().emptyPane}</span>`;
+  if (!oursText && !theirsText) {
+    return { oursHtml: empty, theirsHtml: empty };
+  }
+  const aLines = oursText ? oursText.split('\n') : [];
+  const bLines = theirsText ? theirsText.split('\n') : [];
+  const ops = lcsDiff(aLines, bLines, 50000);
+
+  const oursOut = [], theirsOut = [];
+  let i = 0;
+  while (i < ops.length) {
+    if (ops[i].type === 'eq') {
+      const esc = escapeHtml(ops[i].val) || ' ';
+      oursOut.push(`<span class="diff-line same">${esc}</span>`);
+      theirsOut.push(`<span class="diff-line same">${esc}</span>`);
+      i++;
+      continue;
+    }
+    const dels = [], adds = [];
+    while (i < ops.length && ops[i].type !== 'eq') {
+      if (ops[i].type === 'del') dels.push(ops[i].val);
+      else adds.push(ops[i].val);
+      i++;
+    }
+    const pairs = Math.min(dels.length, adds.length);
+    for (let k = 0; k < pairs; k++) {
+      const { htmlA, htmlB } = diffInlineTokens(dels[k], adds[k]);
+      oursOut.push(`<span class="diff-line chg-ours">${htmlA || ' '}</span>`);
+      theirsOut.push(`<span class="diff-line chg-theirs">${htmlB || ' '}</span>`);
+    }
+    for (let k = pairs; k < dels.length; k++) {
+      oursOut.push(`<span class="diff-line chg-ours"><span class="diff-mark-ours">${escapeHtml(dels[k]) || ' '}</span></span>`);
+    }
+    for (let k = pairs; k < adds.length; k++) {
+      theirsOut.push(`<span class="diff-line chg-theirs"><span class="diff-mark-theirs">${escapeHtml(adds[k]) || ' '}</span></span>`);
+    }
+  }
+  return {
+    oursHtml: oursOut.length ? oursOut.join('') : empty,
+    theirsHtml: theirsOut.length ? theirsOut.join('') : empty,
+  };
+}
+
+function selectFile(idx) {
+  state.activeIdx = idx;
+  renderFileList();
+  const f = state.files[idx];
+  $('editorBar').style.display = 'flex';
+  $('activeFileTitle').textContent = f.path;
+  renderConflicts(f);
+}
+
+function smartMergeBoth(oursText, theirsText) {
+  if (!oursText) return theirsText;
+  if (!theirsText) return oursText;
+  const oLines = oursText.split('\n');
+  const tLines = theirsText.split('\n');
+
+  // Case 1: Both are single-line "from X import ..." from the same module
+  if (oLines.length === 1 && tLines.length === 1) {
+    const mO = oLines[0].match(/^(\s*from\s+\S+\s+import\s+)(.+)$/);
+    const mT = tLines[0].match(/^(\s*from\s+\S+\s+import\s+)(.+)$/);
+    if (mO && mT && mO[1].trim() === mT[1].trim() && !mO[2].includes('(') && !mT[2].includes('(')) {
+      const seen = new Set();
+      const items = [];
+      for (const part of [...mO[2].split(','), ...mT[2].split(',')]) {
+        const clean = part.trim();
+        if (clean && !seen.has(clean)) { seen.add(clean); items.push(clean); }
+      }
+      return mO[1] + items.join(', ');
+    }
+
+    // Case 2: Both are single-line continuation items ending with ")" (e.g. end of multiline import (...))
+    const pO = oLines[0].match(/^(\s*)([^()]+)\)\s*$/);
+    const pT = tLines[0].match(/^(\s*)([^()]+)\)\s*$/);
+    if (pO && pT) {
+      const seen = new Set();
+      const items = [];
+      for (const part of [...pO[2].split(','), ...pT[2].split(',')]) {
+        const clean = part.trim();
+        if (clean && !seen.has(clean)) { seen.add(clean); items.push(clean); }
+      }
+      return pO[1] + items.join(', ') + ')';
+    }
+  }
+
+  return [oursText, theirsText].filter(Boolean).join('\n');
+}
+
+function checkPythonSyntax(code, filename) {
+  if (!/\.py$/i.test(filename || '')) return null;
+  const errors = [];
+  if (/^(<<<<<<<|=======|>>>>>>>)/m.test(code)) {
+    errors.push(t().errMarkersLeft);
+  }
+  const stack = [];
+  const pairs = { '(': ')', '[': ']', '{': '}' };
+  const closeToOpen = { ')': '(', ']': '[', '}': '{' };
+  let line = 1;
+  let i = 0;
+  const n = code.length;
+  while (i < n) {
+    const ch = code[i];
+    if (ch === '\n') { line++; i++; continue; }
+    if (ch === '#') {
+      while (i < n && code[i] !== '\n') i++;
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      const triple = code[i + 1] === ch && code[i + 2] === ch;
+      const startLine = line;
+      i += triple ? 3 : 1;
+      let closed = false;
+      while (i < n) {
+        if (code[i] === '\\') {
+          if (code[i + 1] === '\n') line++;
+          i += 2;
+          continue;
+        }
+        if (code[i] === '\n') {
+          line++;
+          if (!triple) break;
+          i++;
+          continue;
+        }
+        if (triple) {
+          if (code[i] === ch && code[i + 1] === ch && code[i + 2] === ch) {
+            i += 3; closed = true; break;
+          }
+        } else if (code[i] === ch) {
+          i++; closed = true; break;
+        }
+        i++;
+      }
+      if (!closed) errors.push(t().errUnclosedStr(startLine, triple ? ch.repeat(3) : ch));
+      continue;
+    }
+    if (pairs[ch]) {
+      stack.push({ ch, line });
+    } else if (closeToOpen[ch]) {
+      if (stack.length === 0) {
+        errors.push(t().errExtraClose(line, ch));
+      } else {
+        const top = stack[stack.length - 1];
+        if (top.ch !== closeToOpen[ch]) {
+          errors.push(t().errMismatchClose(line, pairs[top.ch], top.line, ch));
+        } else {
+          stack.pop();
+        }
+      }
+    }
+    i++;
+  }
+  if (stack.length > 0) {
+    const top = stack[stack.length - 1];
+    errors.push(t().errUnclosedBracket(top.line, top.ch));
+  }
+  return errors;
+}
+
+function updateSyntaxBadge(file) {
+  const badge = $('syntaxBadge');
+  if (!file || !/\.py$/i.test(file.path) || !file.conflicts.every(c => c.choice !== null)) {
+    badge.style.display = 'none';
+    return null;
+  }
+  const errs = checkPythonSyntax(buildResolvedFile(file), file.path);
+  badge.style.display = 'inline-block';
+  if (errs && errs.length > 0) {
+    badge.className = 'badge badge-red';
+    badge.textContent = '⚠️ ' + errs[0];
+    badge.title = errs.join('\n');
+  } else {
+    badge.className = 'badge badge-green';
+    badge.textContent = t().syntaxOk;
+    badge.title = t().syntaxOkTitle;
+  }
+  return errs;
+}
+
+function applyChoice(file, cIdx, mode) {
+  const c = file.conflicts[cIdx];
+  c.choice = mode;
+  file.saved = false;
+  if (mode === 'ours') {
+    c.resolvedText = c.oursText;
+    c.showEditor = false;
+  } else if (mode === 'theirs') {
+    c.resolvedText = c.theirsText;
+    c.showEditor = false;
+  } else if (mode === 'both') {
+    c.resolvedText = smartMergeBoth(c.oursText, c.theirsText);
+    c.showEditor = true;
+  } else if (mode === 'custom') {
+    if (!c.resolvedText) c.resolvedText = smartMergeBoth(c.oursText, c.theirsText);
+    c.showEditor = true;
+  }
+  renderFileList();
+  renderConflicts(file);
+  updateSummary();
+}
+
+function renderConflicts(file) {
+  const L = t();
+  const wrap = $('conflictsWrap');
+  wrap.innerHTML = '';
+  const allPicked = file.conflicts.every(c => c.choice !== null);
+  $('saveFileBtn').disabled = !allPicked || file.saved;
+  $('saveFileBtn').textContent = file.saved ? L.savedFile : L.saveFile;
+  updateSyntaxBadge(file);
+
+  file.conflicts.forEach((c, cIdx) => {
+    const card = document.createElement('div');
+    card.className = 'conflict-card' + (c.choice ? ' resolved' : '');
+
+    const diff = renderSideBySideDiff(c.oursText, c.theirsText);
+    card.innerHTML = `
+      <div class="conflict-head">
+        <span class="conflict-title">${L.conflictTitle(cIdx + 1, c.startLine + 1, c.endLine + 1)} ${c.choice ? '— <span style="color:#3fb950">' + L.pickedMap[c.choice] + '</span>' : ''}</span>
+        <div class="conflict-btns">
+          <button class="sm btn-ours ${c.choice==='ours'?'picked':''}" data-act="ours">${L.btnOurs}</button>
+          <button class="sm btn-theirs ${c.choice==='theirs'?'picked':''}" data-act="theirs">${L.btnTheirs}</button>
+          <button class="sm btn-both ${c.choice==='both'?'picked':''}" data-act="both">${L.btnBoth}</button>
+          <button class="sm btn-custom ${c.choice==='custom'?'picked':''}" data-act="custom">${L.btnCustom}</button>
+        </div>
+      </div>
+      ${c.ctxBefore ? `<pre class="ctx-block">${escapeHtml(c.ctxBefore)}</pre>` : ''}
+      <div class="split-grid">
+        <div class="pane ours">
+          <div class="pane-label">${L.paneOurs(escapeHtml(c.oursLabel))}</div>
+          <pre class="code-pre">${diff.oursHtml}</pre>
+        </div>
+        <div class="pane theirs">
+          <div class="pane-label">${L.paneTheirs(escapeHtml(c.theirsLabel))}</div>
+          <pre class="code-pre">${diff.theirsHtml}</pre>
+        </div>
+      </div>
+      ${c.choice ? `
+        <div class="result-box">
+          <div class="result-label">
+            <span>${L.resultLabel}</span>
+            <span style="color:var(--muted);font-weight:400;">${L.linesCount(c.resolvedText === '' ? 0 : c.resolvedText.split('\n').length)}</span>
+          </div>
+          <textarea class="result-editor" spellcheck="false"></textarea>
+        </div>
+      ` : ''}
+      ${c.ctxAfter ? `<pre class="ctx-block bottom">${escapeHtml(c.ctxAfter)}</pre>` : ''}
+    `;
+
+    card.querySelectorAll('button[data-act]').forEach(btn => {
+      btn.onclick = () => applyChoice(file, cIdx, btn.dataset.act);
+    });
+
+    const ta = card.querySelector('.result-editor');
+    if (ta) {
+      ta.value = c.resolvedText;
+      ta.style.height = Math.min(360, Math.max(80, (c.resolvedText.split('\n').length + 2) * 19)) + 'px';
+      ta.addEventListener('input', () => {
+        c.resolvedText = ta.value;
+        file.saved = false;
+        $('saveFileBtn').disabled = false;
+        $('saveFileBtn').textContent = t().saveFile;
+        updateSyntaxBadge(file);
+        renderFileList();
+        updateSummary();
+      });
+    }
+
+    wrap.appendChild(card);
+  });
+}
+
+$('allOursBtn').onclick = () => {
+  const f = state.files[state.activeIdx];
+  if (!f) return;
+  f.conflicts.forEach((_, i) => applyChoice(f, i, 'ours'));
+};
+$('allTheirsBtn').onclick = () => {
+  const f = state.files[state.activeIdx];
+  if (!f) return;
+  f.conflicts.forEach((_, i) => applyChoice(f, i, 'theirs'));
+};
+$('allBothBtn').onclick = () => {
+  const f = state.files[state.activeIdx];
+  if (!f) return;
+  f.conflicts.forEach((_, i) => applyChoice(f, i, 'both'));
+};
+
+$('saveFileBtn').onclick = async () => {
+  const f = state.files[state.activeIdx];
+  if (!f) return;
+  try {
+    const { repo, head, token } = getCfg();
+    const content = buildResolvedFile(f);
+    if (content.includes('<<<<<<<') || content.includes('>>>>>>>')) {
+      if (!confirm(t().confirmMarkers)) return;
+    }
+    const syntaxErrs = checkPythonSyntax(content, f.path);
+    if (syntaxErrs && syntaxErrs.length > 0) {
+      if (!confirm(t().confirmSyntax(f.path, syntaxErrs.join('\n• ')))) return;
+    }
+    $('saveFileBtn').disabled = true;
+    setStatus(t().savingFile(f.path, head));
+    const res = await ghFetch(`https://api.github.com/repos/${repo}/contents/${encodePath(f.path)}`, token, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        message: `Resolve conflicts in ${f.path}`,
+        content: utf8ToB64(content),
+        sha: f.sha,
+        branch: head,
+      }),
+    });
+    f.sha = res.content.sha;
+    f.saved = true;
+    renderFileList();
+    renderConflicts(f);
+    updateSummary();
+    setStatus(t().savedOk(f.path, head), 'status-ok');
+
+    // Auto-jump to next unsaved file
+    const nextUnsaved = state.files.findIndex(x => !x.saved);
+    if (nextUnsaved >= 0) selectFile(nextUnsaved);
+  } catch (err) {
+    $('saveFileBtn').disabled = false;
+    setStatus(t().saveErr(err.message), 'status-err');
+  }
+};
+
+$('mergeBtn').onclick = async () => {
+  try {
+    const { repo, base, head, token } = getCfg();
+    if (!confirm(t().confirmMerge(head, base))) return;
+    $('mergeBtn').disabled = true;
+    setStatus(t().merging(head, base));
+    await ghFetch(`https://api.github.com/repos/${repo}/merges`, token, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        base,
+        head,
+        commit_message: `Merge ${head} into ${base} (conflicts resolved)`,
+      }),
+    });
+    setStatus(t().deletingHead(base, head), 'status-ok');
+    try {
+      await ghFetch(`https://api.github.com/repos/${repo}/git/refs/heads/${encodeURIComponent(head)}`, token, { method: 'DELETE' });
+    } catch (_) {}
+    setStatus(t().mergeDone(head, base), 'status-ok');
+    state.files = [];
+    state.activeIdx = -1;
+    renderFileList();
+    updateSummary();
+    $('editorBar').style.display = 'none';
+    $('conflictsWrap').innerHTML = t().mergeDoneHtml(base, head);
+  } catch (err) {
+    $('mergeBtn').disabled = false;
+    setStatus(t().mergeErr(err.message), 'status-err');
+  }
+};
+
+applyLang();
+</script>
+</body>
+</html>
