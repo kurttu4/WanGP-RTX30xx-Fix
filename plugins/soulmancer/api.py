@@ -13,6 +13,7 @@ import uuid
 import zipfile
 from contextlib import suppress
 from pathlib import Path
+from typing import Literal
 
 from fastapi import FastAPI, File, Form, Header, HTTPException, Query, Request, UploadFile, WebSocket, WebSocketDisconnect
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, Response
@@ -24,6 +25,7 @@ from shared.deepy.assets import browser_language
 from shared.utils.app_outputs import extract_thumbnail, preview_path
 from shared.utils.gallery_sources import APP_EXTENSIONS
 
+from . import presets
 from .engine import auto_profile_text, deepy_engine_choice, face_spec, render_plan
 from .face import dlss_intensity
 from .live_words import LiveWords
@@ -82,6 +84,7 @@ class Start(BaseModel):
     performance: bool = False
     mode: str = "solo"
     cast: list[str] = Field(default_factory=list)
+    framing: Literal["close", "auto"] | None = None  # absent: use each character's saved choice
     rewind: str | None = None  # user message to replace
     replay: str | None = None  # user message to answer again
     conversation: str | None = None  # an id of the cast's, "new", or none for its latest
@@ -148,11 +151,14 @@ def create_app(service) -> FastAPI:
         return asset(f"portraits/{name}")
 
     @app.get("/api/portrait/{avatar_id}")
-    def custom_portrait(avatar_id: str):
+    def custom_portrait(avatar_id: str, body: bool = False):
         avatar = store.avatar(avatar_id)
-        if avatar is None or not Path(avatar["portrait"]).is_file():
+        if avatar is None:
             raise HTTPException(404)
-        return FileResponse(avatar["portrait"], headers={"Cache-Control": "no-cache"})
+        path = store._body_path(avatar) if body else (store._portrait_path(avatar) if avatar.get("close_url") else Path(avatar["portrait"]))
+        if path is None or not path.is_file():
+            raise HTTPException(404)
+        return FileResponse(path, headers={"Cache-Control": "no-cache"})
 
     def avatar_choices(config=None):
         """The choices of the avatar's settings, from their sources: its model's KV Cache setting and WanGP's memory profiles."""
@@ -199,8 +205,7 @@ def create_app(service) -> FastAPI:
         return avatar_choices(draft)
 
     def avatars():
-        """Every avatar, with the shape of its video (width / height: the portrait fitted to the Video Quality, as its runs are made), which
-        the page's card takes."""
+        """The page can switch between Solo and a group without fetching the cast again."""
         from .engine import face_model
         config = store.config()
         server_config = service.render_config
@@ -208,10 +213,17 @@ def create_app(service) -> FastAPI:
         listed = store.avatars()
         for avatar in listed:
             try:
-                avatar["aspect"] = round(service.face.frame_aspect(avatar["portrait"], resolution, model_type), 4)
+                body = avatar.get("framing") == "body"
+                close = str(store._portrait_path(avatar)) if body else avatar["portrait"]
+                if body:
+                    avatar["close_aspect"] = round(service.face.frame_aspect(close, resolution, model_type), 4)
+                avatar["aspect"] = round(service.face.frame_aspect(avatar["portrait"], resolution, model_type, full_body=body), 4)
+                avatar["solo_aspect"] = round(service.face.frame_aspect(close, resolution, model_type, solo=True), 4)
             except (OSError, Image.DecompressionBombError):
                 # Keep the card editable. The placeholder is only for the page, never a face for generation.
                 avatar.update(aspect=0.75, portrait_url="portraits/unavailable.svg")
+                if avatar.get("close_url"):
+                    avatar["body_url" if "close_aspect" in avatar else "close_url"] = avatar["portrait_url"]
         return listed
 
     def state():
@@ -222,7 +234,8 @@ def create_app(service) -> FastAPI:
         if any(c.get("disabled") and c["value"] == config["upscaler"] for c in choices["upscaler_choices"]):
             config["upscaler"] = "auto"  # A DLSS preference saved on a different PC.
         casts = {"solo": [config["solo"]], "group": config["group"]}
-        return {"config": config, "avatars": avatars(), "voices": [{"id": key, **value} for key, value in VOICES.items()], "resolutions": list(RESOLUTIONS),
+        return {"config": config, "avatars": avatars(), "distant_views": presets.DISTANT_VIEWS,
+                "voices": [{"id": key, **value} for key, value in VOICES.items()], "resolutions": list(RESOLUTIONS),
                 "you": store.you(), "user_voices": [{"id": key, "label": value["label"]} for key, value in USER_VOICES.items()],
                 "max_group": MAX_GROUP, "personality_chars": PERSONALITY_CHARS, "conversations": {mode: store.conversations(cast) for mode, cast in casts.items()},
                 "group_conversations": store.group_conversations(avatar["id"] for avatar in store.avatars()), **choices, **service.snapshot()}
@@ -315,15 +328,17 @@ def create_app(service) -> FastAPI:
         return FileResponse(avatar["voice_sample"], media_type="audio/wav", headers={"Cache-Control": "no-cache"})
 
     @app.post("/api/avatars")
-    async def save_avatar(data: str = Form(...), portrait: UploadFile | None = File(default=None), sample: UploadFile | None = File(default=None)):
+    async def save_avatar(data: str = Form(...), portrait: UploadFile | None = File(default=None), sample: UploadFile | None = File(default=None),
+                          body: UploadFile | None = File(default=None)):
         fields = json.loads(data)
         content = await portrait.read() if portrait is not None else None
-        if content is not None and len(content) > 20 * 2**20:
+        full = await body.read() if body is not None else None
+        if max(len(content or b""), len(full or b"")) > 20 * 2**20:
             raise ValueError("The portrait is too large (20 MB at most).")
         sound = (await sample.read(), sample.filename) if sample is not None else None
         if sound is not None and len(sound[0]) > 50 * 2**20:
             raise ValueError("The voice sample is too large (50 MB at most).")
-        avatar = await run_in_threadpool(store.save_avatar, fields, content, sound)
+        avatar = await run_in_threadpool(store.save_avatar, fields, content, sound, full)
         return {"avatar": avatar, **state()}
 
     @app.get("/api/avatars/{avatar_id}/export")
@@ -359,7 +374,8 @@ def create_app(service) -> FastAPI:
         service.ears.browser = browser_language(accept_language)
         if request.mode not in ("solo", "group"):
             raise ValueError("mode is solo or group")
-        await run_in_threadpool(service.start, request.mode, request.cast[:MAX_GROUP], request.conversation, request.rewind, request.replay, request.performance)
+        await run_in_threadpool(service.start, request.mode, request.cast[:MAX_GROUP], request.conversation, request.rewind, request.replay,
+                                request.performance, framing=request.framing)
         return state()
 
     @app.get("/api/theater")
@@ -565,7 +581,7 @@ def create_app(service) -> FastAPI:
         return chat_history(store, conversation_id, writer, after)
 
     @app.get("/api/conversations/{conversation_id}")
-    def conversation(conversation_id: str):
+    def conversation(conversation_id: str, opening: bool = False):
         """A conversation to look at without a session: its messages and the clips of its lines (replays, export)."""
         if not store.conversation_dir(conversation_id).is_dir():
             raise HTTPException(404)
@@ -574,6 +590,15 @@ def create_app(service) -> FastAPI:
             data["draft_video"] = bool(store.conversation_info(conversation_id).get("draft_video"))
             data["actors"] = {key: {"id": key, "name": actor["name"], "portrait_url": actor["portrait_url"]}
                               for key, actor in store.play_cast(conversation_id).items() if actor.get("portrait_url")}
+        if opening:
+            info = store.conversation_info(conversation_id)
+            if "actors" in data:
+                data["production"] = {"id": conversation_id, "title": store.conversation_title(info, data["transcript"]),
+                                      "cast": info.get("cast", []), "free_stage": bool(info.get("free_stage") or info.get("performance"))}
+            elif cast := info.get("cast"):
+                mode = "group" if len(cast) > 1 else "solo"
+                data["selection"] = {"mode": mode, mode: cast if mode == "group" else cast[0]}
+                data["conversations"] = store.conversations(cast)
         return data
 
     @app.post("/api/conversations/{conversation_id}/export")
@@ -830,11 +855,14 @@ def create_app(service) -> FastAPI:
         path = Path(tempfile.gettempdir()) / f"wangp_soulmancer_voice_{uuid.uuid4().hex}{suffix}"
         with path.open("wb") as handle:
             shutil.copyfileobj(file.file, handle)
+        live = service.saying.get(message)
         try:
             result = await run_in_threadpool(session.hear, path, received if started is None else _started(started), client_started=started, preferences=delivery, held=held,
-                                             live=service.saying.get(message), samples=samples, thinking_grace_ms=thinking_grace_ms,
+                                             live=live, samples=samples, thinking_grace_ms=thinking_grace_ms,
                                              pause_revision=pause_revision, playback=cursor)
         finally:
+            if live is not None:
+                live.resume()  # discard any unconfirmed reading (silence, Pause, failed upload)
             with suppress(OSError):
                 path.unlink()
         return result if isinstance(result, dict) else {"text": result}
@@ -859,7 +887,11 @@ def create_app(service) -> FastAPI:
                 if part.get("bytes"):
                     live.add(part["bytes"])
                 else:
-                    live.pause(int(json.loads(part["text"])["pause"]))
+                    event = json.loads(part["text"])
+                    if event.get("resumed"):
+                        live.resume()
+                    else:
+                        live.pause(int(event["pause"]), event.get("preview"), event.get("remainingMs", 0))
         finally:
             del service.saying[message]
             live.close()
@@ -868,11 +900,18 @@ def create_app(service) -> FastAPI:
 
     @app.post("/api/session/media")
     async def media(file: UploadFile = File(...), text: str = Form(default=""), started: float | None = Form(default=None), delivery: str = Form("", max_length=100)):
+        from shared.deepy import documents
         session = chatting()
         received = _started(started) if started is not None else time.perf_counter()
         suffix = Path(file.filename or "").suffix.lower()
+        if suffix in documents.EXTENSIONS:
+            entry = await documents.receive(file, documents.save_plugin_upload, session.session_dir / "documents")
+            if session is not chatting():
+                raise ValueError("The conversation changed while the document was uploading. Attach it again.")
+            await run_in_threadpool(session.user_input, text, [entry], "media", received, client_started=started, preferences=delivery)
+            return {"document": entry["name"]}
         if suffix not in MEDIA_TYPES:
-            raise ValueError("Upload an image, a video or an audio file.")
+            raise ValueError("Upload an image, video, audio, text, PDF or Office document.")
         folder = session.session_dir / "uploads"
         folder.mkdir(parents=True, exist_ok=True)
         name = re.sub(r"[^\w.-]+", "_", Path(file.filename).stem)[:60] or "upload"

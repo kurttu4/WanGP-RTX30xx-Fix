@@ -16,12 +16,15 @@
   <link rel="stylesheet" href="assets/image_zoom.css">
   <link rel="stylesheet" href="assets/workspaces.css">
   <link rel="stylesheet" href="assets/app_player.css">
+  <link rel="stylesheet" href="assets/session_browser.css">
   <!-- PAGE GPU -->
   <script defer src="assets/transport.js"></script>
   <script defer src="assets/form_sync.js"></script>
   <script defer src="assets/workspaces.js"></script>
   <script defer src="assets/media_view.js"></script>
   <script defer src="assets/app_player.js"></script>
+  <script defer src="assets/plugin_chat.js"></script>
+  <script defer src="assets/session_browser.js"></script>
   <script defer src="assets/image_zoom.js"></script>
   <script defer src="assets/mesh_viewer.js"></script>
   <script defer src="assets/app.js"></script>
@@ -87,7 +90,7 @@
             </label>
             <div id="property-mode"></div><div id="property-fields" class="settings-fields"></div>
           </section>
-          <section id="templates-settings" role="tabpanel" aria-labelledby="templates-tab" hidden><p>Select the existing settings template used by each tool.</p><div id="template-fields" class="settings-fields"></div></section>
+          <section id="templates-settings" role="tabpanel" aria-labelledby="templates-tab" hidden><p>Select the existing settings template used by each tool.</p><p id="offline-warning" role="status" hidden>WanGP is offline. Model downloads are blocked until you go online.</p><div id="template-fields" class="settings-fields"></div></section>
         </div>
         <footer class="settings-footer"><span id="settings-status" role="status"></span><button id="save-settings" type="submit" disabled>Save settings</button></footer>
       </form>

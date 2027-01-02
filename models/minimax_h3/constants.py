@@ -58,8 +58,13 @@ VIDEO_VAE_INT8_FILE = "minimax_h3/minimax_h3_video_vae_qkv_split_int8_convrot.sa
 VIDEO_VAE_LIGHT_FILE = "minimax_h3/minimax_h3_lightvae_lite_bf16.safetensors"
 VIDEO_VAE_LIGHT_INT8_FILE = "minimax_h3/minimax_h3_lightvae_qkv_split_lite_int8_convrot.safetensors"
 VIDEO_VAE_SOL_INT8_FILE = "minimax_h3/minimax_h3_sol_vae_int8_convrot.safetensors"  # the H3 encoder with Sol-H3-VAE's decoder
+<<<<<<< HEAD
 VIDEO_VAE_CRISP_INT8_FILE = "minimax_h3/minimax_h3_crispvae_enc_int8_convrot.safetensors"  # CrispVAE INT8 ConvRot (local)
 VIDEO_VAE_CRISP_BF16_FILE = "minimax_h3/minimax_h3_crispvae_enc_bf16.safetensors"  # CrispVAE BF16 (local)
+=======
+LIVEVAE_ENCODER_FILE = "minimax_h3/h3_livevae_encoder_int8_convrot.safetensors"
+LIVEVAE_INT8_FILE = "minimax_h3/h3_livevae_decoder_int8_convrot.safetensors"
+>>>>>>> 49103565eac769ce70664ba3593d933d8c979def
 AUDIO_VAE_FILE = "MiniMax-H3-audio_vae_fp32.safetensors"
 LATENT_UPSCALER_FOLDER = "minimax_h3"
 LATENT_UPSCALER_FILE = "minimax_h3_latent_upscaler_3d_bf16.safetensors"

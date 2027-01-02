@@ -286,6 +286,7 @@ A job never gets more than Deepy's own settings allow, and it cannot cancel or m
 
 - **Start Fresh at Each Run** deletes the previous conversation. **Continue the Same Conversation** keeps it, at the price of a slower start as it grows. In both cases Deepy keeps notes for the job and knows its last publications, so that it can avoid repeating itself.
 - **Last Conversation and Notes** shows what was said during the last run and what Deepy noted, and clears either one.
+- In Deepy Prime, open **History** and choose **Deepy Jobs** to read the conversation each job currently keeps, including thoughts and tool calls. **Open in Deepy Jobs** takes you to the job in the scheduler.
 
 Runs use the language model chosen for Deepy. Your own conversation is put aside during a run and comes back unchanged.
 
@@ -317,6 +318,14 @@ In Gradio, either use the chat **+** button or open **Media Info / Late Post Pro
 Files waiting for the next request appear as thumbnails above the message box: click one to view it, or its **×** to remove it. Sending the request consumes those attachments, and your message keeps them above its text, so you can see what each request used without searching the gallery. Removing an attachment from the composer does not delete its workspace file.
 
 Importing a file that is already in the gallery moves it to the end of the gallery, beside your latest creations, instead of jumping back to its old place.
+
+### Attach documents in Deepy Prime
+
+In Gradio and the Web app, use the chat **+** button or drop files onto the chat. You can mix media and documents in one request. Select a document card to preview the text or download the original. For example, attach a storyboard and a cast list, then ask Prime to match each scene to the people in it.
+
+- You can attach text, Markdown, code, subtitles, CSV, JSON, PDF, Word (.docx), Excel (.xlsx), PowerPoint (.pptx) and OpenDocument (.odt, .ods, .odp) files up to 50 MiB each. Save older Office documents in a current format first. Remove password protection before uploading.
+- Prime keeps the originals under `workspace/uploads` in the session. Repeated names get a number. The files follow a saved session through duplication, export and import. Attaching a document leaves the gallery selection alone.
+- Prime receives file references and reads the relevant parts as needed. PDF and Office previews show extracted text. For scanned PDFs, up to 40 pages with readable images are saved for vision. Layout and embedded objects may differ from the original.
 
 ### Select media and refer to it naturally
 
@@ -415,9 +424,23 @@ At the top of **Templates Settings used by Tools**, Prime offers **Speed** and *
 - **Speed:** Fast (default) favors models with native acceleration or accelerator profiles. Standard favors ordinary generation without automatically adding an accelerator. No preference ignores speed.
 - **Model Size:** Smaller (default) favors declared lighter variants; Larger favors full variants. No preference ignores size. These labels compare variants, not absolute GB, VRAM use or quality.
 
-Prime first checks required inputs and the requested speciality, then prefers candidates matching both preferences over those matching only one. For example, an H3 request with a subject reference can select a compatible lighter Ref2VA variant and its recommended accelerator. An infographic request can find a model declaring that strength. If only some speciality terms match, Prime receives the missing terms and checks essential requirements before generating.
+Prime first checks required inputs and the requested speciality, then prefers candidates matching both preferences over those matching only one. When those criteria tie, Prime prefers an installed model to avoid a download. For example, an H3 request with a subject reference can select a compatible lighter Ref2VA variant and its recommended accelerator. An infographic request can find a model declaring that strength. If only some speciality terms match, Prime receives the missing terms and checks essential requirements before generating.
 
-Fast uses a model's recommended accelerator settings when available. Natively accelerated models already use accelerated defaults. Your configured templates keep their settings; these preferences do not replace them on ordinary requests. Changes reach Prime as a hidden runtime update on the next turn, including with a remote LLM; no conversation restart is needed. Deepy Zero has no model-preference controls or injection.
+Fast uses a model's recommended accelerator settings when available. Natively accelerated models already use accelerated defaults. Your configured templates keep their settings; these preferences do not replace them on ordinary requests. Changes reach Prime as a hidden runtime update on the next turn, including with a remote LLM; no conversation restart is needed. Speed and Model Size apply only to Prime.
+
+### Allow Model Downloads
+
+In **Ask Deepy > Settings > Templates Settings used by Tools**, choose which generation models Deepy can download. This permission applies to both Prime and Zero. Models installed for the current precision remain available in all three modes.
+
+- **All Models** is the default. Deepy can discover and download any compatible model.
+- **My Selection and Default Templates** also allows missing models from your WanGP model selection, including selected families, and the model behind each configured default tool template. Choosing a default does not change your WanGP selection or grant permission for every other template.
+- **No Downloads** limits discovery to installed models. A missing default returns an error to Deepy. Prime can then search for a compatible installed model. If the task requires a specific unavailable model, Deepy should tell you what is missing.
+
+While online, an app can [declare the models a job requires](PLUGINS.md#required-generation-models). Those models can download even under **No Downloads**. Showrunner uses this for production and shot templates, including **Render now**. Soulmancer uses it for cast pictures and videos, Studio previews and cutaways. The exception ends with the job or its direct generation session.
+
+While WanGP is offline, all downloads are blocked, including app requests. The setting still shows your saved choice, which takes effect when you go online again. A warning appears above the templates while offline. See [the Online / Offline switch](CLI.md#offline-mode).
+
+Deepy reuses the model selector’s file checks. Downloads refresh the results. Files copied or deleted outside WanGP may take up to a minute to appear in discovery. A submission checks the chosen model again. A job without download permission also stops if an optional feature needs an additional download. The setting does not restrict ordinary manual generation or installation of Deepy’s own language model.
 
 ### Generation defaults
 
@@ -484,6 +507,33 @@ Unavailable media do not prevent resuming a conversation or opening its gallery.
 
 In Gradio you can resume, rename, duplicate, export, import, or delete sessions. In Web, use the session selector in the top bar. In CLI, use `/sessions` and `/resume <ref>`. Wait for active or paused work to finish before switching sessions. If an automatic or manually entered session name is already used, Deepy adds an available number, such as **My video (2)**. Names differing only in capitalization count as duplicates.
 
+### Browse and manage saved Prime sessions
+
+In Gradio, open **History** next to **Settings** on the edge of the Deepy chat. On small screens, look for the clock icon. In the Web app, the clock is beside the session picker. Search by title, then choose a conversation. When you select another session, History keeps the same tab open. You can browse during a render without switching the live chat, its gallery or the queue.
+
+Use the filter above the list to switch between **My sessions** and the workspace groups of enabled plugins. **Deepy Jobs** lists one saved conversation per scheduled job. **Showrunner** lists production chats. **Soulmancer** separates Avatar conversations from Studio productions. **WanDini** lists the Deepy requests saved with each image. Search by conversation or workspace name.
+
+Plugin sessions are read only in History. You can copy items into your gallery or attach them to a personal chat. **Open in** opens the original project or conversation in its app in a new tab. Use that app to continue or manage the project. **Archived**, **Rename**, **Delete** and **Resume Session** apply to personal sessions.
+
+- **Conversation** shows the saved messages and attachments.
+- **Media** opens on **Session Media**, the items used or made in that conversation. Switch to **Entire Workspace** to see all the items in its linked gallery, including other work in a shared workspace.
+- **Files** lists the conversation's documents and working files. Select an item to preview it or download the original.
+
+Open an image to zoom with **+** and **−**, the mouse wheel or a pinch. In a media grid, use the left and right arrows to move between items on the page. Press **Esc** to return to the session browser.
+
+You can reuse items during a render without resuming the saved conversation. Open an item and choose one of the following actions.
+
+- **Add to Gallery** copies media into the workspace selected in your gallery. Your draft stays unchanged.
+- **Attach to Deepy** adds the item to your current draft, ready for your next message. Media goes into the current conversation's gallery. Documents and other files go into its session workspace. You can attach several items before returning to chat.
+
+Both actions leave the originals in place, including when you browse an archived session. If Deepy has its own workspace, attaching media during a render keeps the running task in its original workspace.
+
+During a render, you can **Rename**, **Archive** or **Delete** other saved sessions. Rename also updates the dedicated workspace name. Archive hides the session and its dedicated workspace. Delete moves the session to the trash and removes its dedicated gallery. Shared workspaces stay available. If a running or queued job needs a session's workspace, wait until it finishes before archiving or deleting that session.
+
+When idle, choose **Resume Session** to switch conversations. If you have an open conversation, a draft or an attachment, Deepy asks you to confirm the switch and shows the name of the session you chose. From an empty chat, Resume opens it directly. **New Conversation** always asks for confirmation. Choose **Cancel** or press **Esc** to keep your current conversation and draft.
+
+Choose **Archived** and **Restore Session** to bring a session back to the saved list. Archiving or deleting the current session opens a new conversation.
+
 ### Keep links or copy media
 
 The **Gallery Media** session setting controls portability:
@@ -508,7 +558,7 @@ In Gradio, the magnifier beside the workspace selector opens the full workspace 
 - import more media
 - permanently delete selected files after confirmation
 
-The lock protects a workspace from automatic archiving. The broom sets an inactivity period for archiving old, unlocked workspaces at WanGP startup. Archiving hides the workspace but leaves its media files in place. There is currently no restore button, so protect any workspace you expect to revisit.
+The lock protects a workspace from automatic archiving. The broom sets an inactivity period for archiving old, unlocked workspaces at WanGP startup. Archiving hides the workspace and leaves its media files in place. For a dedicated Prime session, restoring the session brings its workspace back too. Protect other workspaces you expect to revisit.
 
 See [Gallery Workspaces](WORKSPACES.md) for the relationship between workspaces and galleries, the complete workspace-manager workflow, synchronization rules, dedicated Deepy workspaces, safe deletion, archiving, restoration, and backups.
 
@@ -519,7 +569,8 @@ Plugins can send Deepy requests of their own, with media, for example to edit th
 - **Waiting:** a Plugin's request starts when Deepy and the generation queue are free.
 - **While it runs**, open Deepy to see the current conversation, including messages sent while the window was closed. Replies show the Plugin’s name, such as **Showrunner** or **Soulmancer**, unless the Plugin supplies another label. Your gallery stays where you left it. You can open the Plugin's workspace to see results as they arrive, then browse elsewhere. Deepy keeps saving the Plugin's work to the same workspace throughout the job.
 - **During the conversation**, you can follow, pause or stop the Plugin's work. A message you send goes to the Plugin's conversation. Wait for the job to finish before changing conversations.
-- **When the job ends**, your conversation normally returns even if saved sessions are disabled. A Plugin can keep its conversation visible across several jobs. For example, Soulmancer Studio stays visible during review and playback until the production ends or you ask Deepy your own question. The main gallery keeps your latest selection unless you were viewing a temporary workspace that the Plugin removed. Plugin conversations stay with the Plugin and do not appear in the session list.
+- **In History**, your saved conversation is marked **On hold** while a Plugin uses Deepy. It stays protected until Deepy returns to it. You can still browse and manage other personal sessions. Showrunner keeps its own conversation with the production. Open the production in Showrunner to continue it.
+- **When the job ends**, your conversation normally returns even if saved sessions are disabled. A Plugin can keep its conversation visible across several jobs. For example, Soulmancer Studio stays visible during review and playback until the production ends or you ask Deepy your own question. The main gallery keeps your latest selection unless you were viewing a temporary workspace that the Plugin removed. Plugin conversations stay with the Plugin. Participating Plugins make saved Prime sessions available through the History filter.
 
 Plugin developers: see [Running Deepy Jobs](PLUGINS.md#running-deepy-jobs) in the Plugin guide.
 

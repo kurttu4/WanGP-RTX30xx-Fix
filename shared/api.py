@@ -29,7 +29,7 @@ from shared.tinyvae.media import VideoPreview
 from shared.utils.generation_estimate import generation_status, left_text
 from shared.utils.generation_state import generation_clock
 
-from shared.utils.frame_scheduler import fit_video_length, normalize_output_frame_count
+from shared.utils.frame_scheduler import frames_from_seconds, normalize_output_frame_count
 from shared.utils.gallery_sources import GALLERY_SOURCES, gallery_state_defaults
 from shared.utils.process_locks import set_main_generation_running
 from shared.utils.virtual_media import get_virtual_media_vsource, parse_virtual_media_path, replace_virtual_media_source
@@ -116,6 +116,8 @@ def apply_media_flag_defaults(settings: dict[str, Any], model_def: dict[str, Any
 
 
 def _model_frames_maximum(runtime_module: Any, model_type: str, model_def: dict[str, Any]) -> int:
+    if "max_duration_seconds" in model_def:
+        return frames_from_seconds(model_def["max_duration_seconds"], model_def["fps"], model_def)
     handler_defaults = {}
     runtime_module.get_model_handler(model_type).update_default_settings(model_def["architecture"], model_def, handler_defaults)
     sliding_window_size = handler_defaults.get("sliding_window_size")
@@ -150,8 +152,7 @@ def apply_video_length_duration(settings: dict[str, Any], model_def: dict[str, A
         fps = float(model_def.get("fps", 16))
     if not math.isfinite(fps) or fps <= 0:
         raise ValueError("A positive numeric force_fps or model fps is required when video_length uses seconds")
-    requested_frames = int(round(seconds * fps))
-    frames = fit_video_length(requested_frames, model_def.get("frames_minimum", 5), model_def.get("frames_steps", 4), model_def.get("frames_offset", 1))
+    frames = frames_from_seconds(seconds, fps, model_def)
     settings["video_length"] = frames
     return {"input": raw_value, "seconds": seconds, "fps": fps, "frames": frames}
 
@@ -632,16 +633,21 @@ class WanGPSession:
         if name_patterns:
             records = [record for record in records if any(fnmatch.fnmatchcase(str(record.get("name", "") or "").casefold(), pattern) for pattern in name_patterns)]
         if query_text:
-            records = [
-                record for record in records
-                if query_text in " ".join(
-                    str(value or "").casefold()
-                    for value in (
-                        record.get("model_type"), record.get("name"), record.get("description"),
-                        record.get("metadata", {}).get("family"), record.get("metadata", {}).get("family_label"), record.get("metadata", {}).get("base_model_type"),
-                    )
-                )
-            ]
+            # A user may write H3-Image as H3 Image or h3_image. Keep version dots and literal description searches.
+            separators = re.compile(r"[\s_-]+")
+            name_query = separators.sub("", query_text)
+
+            def matches(record):
+                metadata = record.get("metadata", {})
+                names = (record.get("model_type"), record.get("name"), metadata.get("family"), metadata.get("family_label"), metadata.get("base_model_type"))
+                if query_text in str(record.get("description") or "").casefold():
+                    return True
+                folded = (str(name).casefold() for name in names if name)
+                if not name_query:  # a search for a literal "-" or "_"
+                    return any(query_text in name for name in folded)
+                return any(name_query in separators.sub("", name) for name in folded)
+
+            records = [record for record in records if matches(record)]
         if resolution is not None:
             selected = []
             for record in records:
@@ -652,6 +658,11 @@ class WanGPSession:
                     record["metadata"]["resolution_assessment"] = assessment
                     selected.append(record)
             records = selected
+        if hasattr(self, "_deepy_download_settings"):
+            from shared.deepy.model_downloads import for_session
+            access = for_session(self)
+            if access is not None:
+                records = [record for record in records if access.visible(record["model_type"])]
         offset = max(0, int(offset or 0))
         if limit is None:
             return records[offset:]
@@ -1027,6 +1038,12 @@ class WanGPSession:
             job = SessionJob(self)
             self._bind_callbacks_to_job(job, callbacks)
             prepared_tasks = copy.deepcopy(tasks)
+            if hasattr(self, "_deepy_download_settings"):
+                from shared.deepy.model_downloads import for_session, prepare_task
+                access = for_session(self)
+                if access is not None:
+                    for task in prepared_tasks:
+                        prepare_task(task, access)
             from shared.utils.workspace_storage import capture_task
             for task in prepared_tasks:
                 if getattr(self, '_workspace_id', None):

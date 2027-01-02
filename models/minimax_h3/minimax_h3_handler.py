@@ -32,7 +32,11 @@ from .constants import (H3_AUDIO_REFINEMENT_SETTING, H3_CONTROL_LATENT_CONTINUAT
 from .dialogue import H3_DIALOGUE_GENERATION, H3_DIALOGUE_MAX_TOTAL_SECONDS, H3_DIALOGUE_PROMPT_INFOS
 from .constants import (AUDIO_VAE_FILE, LATENT_UPSCALER_FILE, LATENT_UPSCALER_FOLDER, REFVSR_ADAPTER, REFVSR_LORA_KEY, REFVSR_UPSAMPLER, refvsr_phase_2, TEXT_ENCODER_FOLDER,
                               VIDEO_VAE_FILE, VIDEO_VAE_FP8MIX_FILE, VIDEO_VAE_INT8_FILE, VIDEO_VAE_LIGHT_FILE, VIDEO_VAE_LIGHT_INT8_FILE,
+<<<<<<< HEAD
                               VIDEO_VAE_CRISP_BF16_FILE, VIDEO_VAE_CRISP_INT8_FILE, VIDEO_VAE_SOL_INT8_FILE)
+=======
+                              VIDEO_VAE_SOL_INT8_FILE, LIVEVAE_ENCODER_FILE, LIVEVAE_INT8_FILE)
+>>>>>>> 49103565eac769ce70664ba3593d933d8c979def
 from .p_h3_image import (P_H3_IMAGE_ARCHITECTURE, P_H3_IMAGE_FOLDER, P_H3_IMAGE_MAX_IMAGES, P_H3_IMAGE_REPO_ID, P_H3_IMAGE_STEPS, P_H3_IMAGE_SWITCH_THRESHOLD,
                          P_H3_IMAGE_TEXT_ENCODER_BF16, P_H3_IMAGE_TEXT_ENCODER_FOLDER,
                          P_H3_IMAGE_TEXT_ENCODER_INT8, P_H3_IMAGE_VAE_FILE, P_H3_IMAGE_VAE_INT8_FILE, query_p_h3_image_def)
@@ -503,7 +507,7 @@ More aggressive quantization can slightly affect prompt interpretation.
 H3_VEDA_FULL_LAYERS = {"id": H3_VEDA_FULL_LAYERS_SETTING, "name": "Veda Full Attention Layers", "label": "Veda Full Attention Layers", "type": "dropdown",
                        "default": "none", "choices": H3_VEDA_FULL_LAYERS_CHOICES}
 
-H3_VIDEO_VAE_INFOS = """Choose the decoder used to turn generated video into frames.
+H3_VIDEO_VAE_INFOS = """Choose the video VAE used for generation.
 
 - **Auto:** follows Transformer Quantization: INT8 selects INT8 ConvRot Decoder, FP8 selects FP8 Mixed Precision, and other choices select BF16.
 - **BF16:** use the full H3 VAE in BF16.
@@ -511,8 +515,9 @@ H3_VIDEO_VAE_INFOS = """Choose the decoder used to turn generated video into fra
 - **INT8 ConvRot Decoder:** use the quantized full decoder.
 - **LightVAE Lite BF16** and **LightVAE Lite INT8 ConvRot:** use a smaller 12-layer decoder. Both keep the original H3 encoder for first/last frames and references. Decoded detail can differ from the full VAE.
 - **Sol VAE INT8 ConvRot:** a 24-layer decoder distilled from the full one, which decodes whole frames instead of small tiles: about four times faster than the full VAE and, from 720p, faster than LightVAE, with almost the full VAE's detail. It keeps the original H3 encoder. Its decoding memory grows with the resolution and length of the video: about 4.3 GB for 5 seconds at 1080p, 1 GB more than the INT8 ConvRot Decoder.
+- **LiveVAE INT8 ConvRot** replaces both the encoder and decoder. It processes one latent at a time and uses the encoder mean for references. Fine textures and motion can differ from the original H3 VAE.
 
-Selecting **MiniMax H3 VAE** spatial upsampling replaces the selected decoder, including LightVAE, with the X2 decoder.
+Selecting **MiniMax H3 VAE** spatial upsampling overrides the selected VAE with the X2 model.
 """
 
 H3_DENOISING_PRIORITY_INFOS = """Choose which memory limit matters most during denoising and video decoding.
@@ -640,7 +645,7 @@ def _dwd_config(name, prefix, modules=(), **schedule):
     """Keep the host's ControlNet or Veda predictor alongside the retrained blocks and pixel head."""
     head = [build_hf_url(REPO_ID, f"{prefix}_{precision}.safetensors") for precision in ("bf16", "int8_convrot")]
     return {"name": name, "modules": [*modules, head], "preload_URLs": [build_hf_url(REPO_ID, "loras", f"{prefix}_lora_bf16.safetensors") + "|%lora_dir"],
-            "video_vae_file": VIDEO_VAE_INT8_FILE, "cuda_graphs": [], **schedule}
+            "video_vae_file": VIDEO_VAE_INT8_FILE, **schedule}
 
 
 def _pi_h3_config(steps, release, modules=()):
@@ -670,7 +675,7 @@ def _add_dwd_choices(result, base_model_type, model_def):
         for steps in (2, 3):
             choices[f"ultraframe_{steps}"] = _dwd_config(
                 f"DWD UltraFrame · {steps}+1", "minimax_h3_ref2va_ultraframe_dwd", modules, dwd_two_phase=True, ultraframe_steps=steps,
-                self_refiner=False, latent_upscaler_file="minimax_h3_latent_upscaler_lms_v0.1_bf16.safetensors")
+                cuda_graphs=[], self_refiner=False, latent_upscaler_file="minimax_h3_latent_upscaler_lms_v0.1_bf16.safetensors")
         choices["_infos"] += """
 **DWD UltraFrame** was trained on Ref2VA Pruned for 1080p and 2K. Choose 2+1 Fast or 3+1 Cinema. Leave **One Phase** selected. UltraFrame adds its own second phase with one step at your selected resolution.
 """
@@ -918,8 +923,16 @@ class family_handler:
             raise ValueError(f"MiniMax H3 does not support step-skipping type {cache_type!r}")
 
     @staticmethod
+    def reference_mode(base_model_type):
+        return base_model_type in (REF2VA_ARCHITECTURE, REF2VA_PRUNED_ARCHITECTURE, TTS_REF2VA_PRUNED_ARCHITECTURE, VIGGLE_ARCHITECTURE,
+                                   VIGGLE_REMAKE_ARCHITECTURE, P_H3_IMAGE_ARCHITECTURE, *H3_IMAGE_ARCHITECTURES)
+
+    @staticmethod
     def query_model_def(base_model_type, model_def):
         result = family_handler._base_model_def(base_model_type, model_def)
+        if model_def.get("yimu"):
+            from .yimu_prompt import model_definition
+            return model_definition(result)
         _add_dwd_choices(result, base_model_type, model_def)
         return result
 
@@ -1091,8 +1104,8 @@ class family_handler:
         result = {
             "dtype": "bf16",
             "device_explicit": True,
-            # pi-H3 (dwd): 2 to 4 steps, and each prompt of another length records the block graphs again (+1.6 s) against nothing saved per pass (5090, 832x480)
-            "cuda_graphs": [] if veda or fasth3 or dwd or dwd_two_phase else ["transformer"],
+            # pi-H3 DWD uses the host transformer's graphs, including when selected as a Video VAE.
+            "cuda_graphs": [] if veda or fasth3 or dwd_two_phase else ["transformer"],
             "uint8_guides": _uint8_guides,
             "tiny_vae_architecture": REF2VA_ARCHITECTURE,
             "size": "lighter" if pruned else "large",
@@ -1226,8 +1239,12 @@ class family_handler:
                 "lightvae": {"name": "LightVAE Lite BF16", "video_vae_file": VIDEO_VAE_LIGHT_FILE, "x2_vae_file": X2_VAE_FILE},
                 "lightvae_int8": {"name": "LightVAE Lite INT8 ConvRot", "video_vae_file": VIDEO_VAE_LIGHT_INT8_FILE, "x2_vae_file": X2_VAE_INT8_FILE},
                 "sol_int8": {"name": "Sol VAE INT8 ConvRot", "video_vae_file": VIDEO_VAE_SOL_INT8_FILE, "x2_vae_file": X2_VAE_INT8_FILE},
+<<<<<<< HEAD
                 "crisp_int8": {"name": "CrispVAE INT8 ConvRot (local)", "video_vae_file": VIDEO_VAE_CRISP_INT8_FILE, "x2_vae_file": X2_VAE_INT8_FILE},
                 "crisp_bf16": {"name": "CrispVAE BF16 (local)", "video_vae_file": VIDEO_VAE_CRISP_BF16_FILE, "x2_vae_file": X2_VAE_FILE},
+=======
+                "livevae_int8": {"name": "LiveVAE INT8 ConvRot", "video_vae_file": LIVEVAE_INT8_FILE, "x2_vae_file": X2_VAE_INT8_FILE},
+>>>>>>> 49103565eac769ce70664ba3593d933d8c979def
             },
             "system_configs3": {
                 "_id": "priority", "_name": "DiT Denoising Priority",
@@ -1236,6 +1253,7 @@ class family_handler:
                 "lower_ram": {"name": "Lower RAM", "qkv_splitting": False},
             },
         }
+        result["system_configs2"]["livevae_int8"]["cuda_graphs"] = [*result["cuda_graphs"], "vae", "video_encoder"]
         if pdd or hyperflow or dwd or dwd_two_phase:
             result["custom_settings"] = result["custom_settings"][:1]
         if dwd or dwd_two_phase:  # its pixel head replaces the VAE decoders: the VAE only encodes (the file with the FP16 encoder), the release takes its choice
@@ -1446,6 +1464,7 @@ class family_handler:
             result["infos"] += "\n\n**MiniMax H3 VAE:** " + X2_VAE_DESCRIPTION
             result["deepy_infos"] += " MiniMax H3 VAE replaces the default VAE and handles decoding and upsampling together. Choose `h3_vae*2` to double the output width and height, `h3_vae*1.5` to enlarge them by half, or `h3_vae*1` to keep the original size."
         if not dwd and not dwd_two_phase:  # no Video VAE choice there
+            result["deepy_infos"] += " Video VAE config `livevae_int8` selects LiveVAE INT8 ConvRot for faster video encoding and decoding. Texture and motion may change."
             result["deepy_infos"] += " Video VAE configs `lightvae` and `lightvae_int8` select LightVAE's 12-layer decoder with the original H3 encoder; decoding may change detail. `sol_int8` selects Sol-H3-VAE's 24-layer decoder distilled from the full one (whole frames, no tiles): about 4x faster than the full VAE, faster than LightVAE from 720p, much closer to the full VAE than LightVAE; decode VRAM grows with resolution and length (about 4.3 GB for 5 s at 1080p, 1 GB more than `int8_convrot`). VAE upsampling overrides this choice with the X2 decoder."
         result["prompt_infos"] += still_prompt_infos
         result["deepy_prompt_infos"] += still_prompt_infos
@@ -1514,6 +1533,9 @@ class family_handler:
 
     @staticmethod
     def validate_generative_settings(base_model_type, model_def, inputs):
+        if model_def.get("yimu"):
+            from .yimu_prompt import validate
+            return validate(inputs)
         # Model loading applies the selected config later. Validate the same schedule now, without changing the shared definition.
         if inputs.get("config"):
             groups = [model_def.get(key) or {} for key in SYSTEM_CONFIG_KEYS]
@@ -1962,6 +1984,9 @@ class family_handler:
             file_lists.append([PTD_HEAD_FILE])
         vae_files = []
         video_vae_file = model_def.get("video_vae_file", VIDEO_VAE_FILE)
+        if video_vae_file == LIVEVAE_INT8_FILE:
+            source_folders.append("minimax_h3")
+            file_lists.append([name.rsplit("/", 1)[-1] for name in (LIVEVAE_ENCODER_FILE, video_vae_file)])
         if video_vae_file in (VIDEO_VAE_FILE, VIDEO_VAE_FP8MIX_FILE):
             vae_files.append(video_vae_file)
         if video_vae_file in (VIDEO_VAE_INT8_FILE, VIDEO_VAE_LIGHT_FILE, VIDEO_VAE_LIGHT_INT8_FILE, VIDEO_VAE_SOL_INT8_FILE):
@@ -1984,7 +2009,7 @@ class family_handler:
             if not distilled_text_encoder:
                 source_folders.append(TEXT_ENCODER_FOLDER)
                 file_lists.append(["config.json", "tokenizer.json", "tokenizer_config.json", "preprocessor_config.json", "vocab.json"])
-            if base_model_type != VIGGLE_REMAKE_ARCHITECTURE:
+            if base_model_type != VIGGLE_REMAKE_ARCHITECTURE and not model_def.get("yimu"):
                 source_folders.append(LATENT_UPSCALER_FOLDER)
                 file_lists.append([model_def.get("latent_upscaler_file", LATENT_UPSCALER_FILE)])
         downloads = [{
@@ -2026,8 +2051,7 @@ class family_handler:
             process_files_def_if_needed(query_x2_vae_files(video_vae_file), status_text="Downloading MiniMax H3 X2 VAE")
         upscaler_file = REFVSR_UPSAMPLER if refvsr_postprocessing else model_def.get("latent_upscaler_file", LATENT_UPSCALER_FILE)
         pipeline = model_factory(model_filename, text_encoder_filename, dtype=dtype,
-                                 reference_mode=base_model_type in (REF2VA_ARCHITECTURE, REF2VA_PRUNED_ARCHITECTURE, TTS_REF2VA_PRUNED_ARCHITECTURE, VIGGLE_ARCHITECTURE, VIGGLE_REMAKE_ARCHITECTURE,
-                                                                    P_H3_IMAGE_ARCHITECTURE, *H3_IMAGE_ARCHITECTURES),
+                                 reference_mode=family_handler.reference_mode(base_model_type),
                                  save_quantized=save_quantized, model_type=model_type,
                                  qkv_splitting=model_def["qkv_splitting"],
                                  qkv_layout=model_def["qkv_layout"],
@@ -2038,7 +2062,8 @@ class family_handler:
                                  audio_only=base_model_type == TTS_REF2VA_PRUNED_ARCHITECTURE,
                                  fixed_prompt_filename=os.path.join(VIGGLE_ASSET_FOLDER, VIGGLE_PROMPT_FILE) if viggle else None,
                                  image_model=image_model, distilled_text_encoder=distilled_text_encoder, remake_mode=remake_mode,
-                                 latent_upscaler_filename=os.path.join(LATENT_UPSCALER_FOLDER, upscaler_file))
+                                 latent_upscaler_filename=None if model_def.get("yimu") else os.path.join(LATENT_UPSCALER_FOLDER, upscaler_file))
+        pipeline.yimu = model_def.get("yimu", False)
         pipeline.ptd = model_def.get("ptd", False)
         if model_def.get("dwd", 0) or model_def.get("dwd_two_phase", False):
             pipeline.dwd_lora = model_def["preload_URLs"][0].split("|", 1)[0]
@@ -2066,7 +2091,7 @@ class family_handler:
             })
             if not viggle:
                 pipe.update({"text_encoder": pipeline.text_encoder.language_model, "vision_encoder": pipeline.text_encoder.visual,
-                             **({} if remake_mode else {"latent_upscaler": pipeline.latent_upscaler})})
+                             **({} if pipeline.latent_upscaler is None else {"latent_upscaler": pipeline.latent_upscaler})})
                 if distilled_text_encoder:
                     pipe["text_connector"] = pipeline.text_encoder.text_connector
         else:
@@ -2074,6 +2099,8 @@ class family_handler:
                 pass
 
             borrowed_names = ("text_encoder", "vision_encoder", "vae", "video_encoder", "audio_vae", "latent_upscaler")
+            if pipeline.yimu:
+                borrowed_names = borrowed_names[:-1]
             if "text_connector" in shared_h3_offloadobj.models:
                 borrowed_names += ("text_connector",)
             pipe = BorrowingPipe(pipe)
@@ -2093,6 +2120,8 @@ class family_handler:
 
     @staticmethod
     def fix_settings(base_model_type, settings_version, model_def, ui_defaults):
+        if model_def.get("yimu"):
+            return
         ui_defaults.pop("input_video_strength", None)
         if model_def.get("veda", False):
             ui_defaults["overrides"] = set_override(ui_defaults.get("overrides", ""), "attention_mode", "veda")
@@ -2152,6 +2181,11 @@ class family_handler:
 
     @staticmethod
     def update_default_settings(base_model_type, model_def, ui_defaults):
+        if model_def.get("yimu"):
+            ui_defaults.update({"num_inference_steps": 4, "flow_shift": 12, "sample_solver": "yimu", "guidance_scale": 1.0,
+                                "guidance_phases": 1, "resolution": "832x480", "video_length": 102, "video_prompt_type": "I",
+                                "audio_prompt_type": "A", "remove_background_images_ref": 0, "prompt_enhancer": ""})
+            return
         ui_defaults.pop("input_video_strength", None)
         if base_model_type in H3_IMAGE_ARCHITECTURES:
             ui_defaults.update({"image_mode": 1, "resolution": "4096x4096", "num_inference_steps": H3_IMAGE_STEPS, "guidance_phases": 1, "guidance_scale": 1.0,
