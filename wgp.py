@@ -92,12 +92,9 @@ from shared import media_process, notifications
 from shared.utils import notification_sound
 from shared.utils import queue_tasks
 from shared.utils.setting_names import settings_error
-<<<<<<< HEAD
 from shared.utils import generation_overrides
 from shared.utils.user_mods import CONTINUE_NO_JOIN, set_continue_no_join, SONG_POS, SONG_AUTO, set_song_pos, set_song_auto, song_pos_add, song_pos_add_frames, song_pos_done
-=======
 from shared.utils import generation_overrides, checkpoint_quantization as checkpoint_quant
->>>>>>> 49103565eac769ce70664ba3593d933d8c979def
 from shared.utils.loras_mutipliers import preparse_loras_multipliers, parse_loras_multipliers
 from shared.utils.utils import convert_tensor_to_image, convert_video_tensor_to_uint8_chunked, save_image, get_video_info, get_video_real_fps, get_file_creation_date, convert_image_to_video, calculate_new_dimensions, convert_image_to_tensor, calculate_dimensions_and_resize_image, rescale_and_crop, get_video_frame, resize_and_remove_background, rgb_bw_to_rgba_mask, image_editor_layer_to_rgb_mask, to_rgb_tensor, get_resampled_video_transparent, get_video_summary_extras
 from shared.utils.utils import calculate_new_dimensions, get_outpainting_dims, get_outpainting_frame_location, get_outpainting_full_area_dimensions, resolve_outpainting_dims
@@ -15551,14 +15548,11 @@ def generate_media_tab(update_form = False, state_dict = None, ui_defaults = Non
                     inputs=[state],
                     outputs=[gallery_tabs, current_gallery_tab, output, *strip_states, abort_btn, earlystop_btn, generate_btn, add_to_queue_btn, current_gen_column, gen_info, queue_accordion, state],
                     trigger_mode="always_last"
-<<<<<<< HEAD
                 ).then(fn=lambda: SONG_POS[0], inputs=None, outputs=[song_pos_number], show_progress="hidden"
                 ).then(
                     unload_model_if_needed,
                      inputs= [state],
                      outputs= []
-=======
->>>>>>> 49103565eac769ce70664ba3593d933d8c979def
                 )
 
             single_hidden_trigger_btn.click(
