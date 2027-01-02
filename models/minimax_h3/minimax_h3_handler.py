@@ -32,11 +32,8 @@ from .constants import (H3_AUDIO_REFINEMENT_SETTING, H3_CONTROL_LATENT_CONTINUAT
 from .dialogue import H3_DIALOGUE_GENERATION, H3_DIALOGUE_MAX_TOTAL_SECONDS, H3_DIALOGUE_PROMPT_INFOS
 from .constants import (AUDIO_VAE_FILE, LATENT_UPSCALER_FILE, LATENT_UPSCALER_FOLDER, REFVSR_ADAPTER, REFVSR_LORA_KEY, REFVSR_UPSAMPLER, refvsr_phase_2, TEXT_ENCODER_FOLDER,
                               VIDEO_VAE_FILE, VIDEO_VAE_FP8MIX_FILE, VIDEO_VAE_INT8_FILE, VIDEO_VAE_LIGHT_FILE, VIDEO_VAE_LIGHT_INT8_FILE,
-<<<<<<< HEAD
                               VIDEO_VAE_CRISP_BF16_FILE, VIDEO_VAE_CRISP_INT8_FILE, VIDEO_VAE_SOL_INT8_FILE)
-=======
                               VIDEO_VAE_SOL_INT8_FILE, LIVEVAE_ENCODER_FILE, LIVEVAE_INT8_FILE)
->>>>>>> 49103565eac769ce70664ba3593d933d8c979def
 from .p_h3_image import (P_H3_IMAGE_ARCHITECTURE, P_H3_IMAGE_FOLDER, P_H3_IMAGE_MAX_IMAGES, P_H3_IMAGE_REPO_ID, P_H3_IMAGE_STEPS, P_H3_IMAGE_SWITCH_THRESHOLD,
                          P_H3_IMAGE_TEXT_ENCODER_BF16, P_H3_IMAGE_TEXT_ENCODER_FOLDER,
                          P_H3_IMAGE_TEXT_ENCODER_INT8, P_H3_IMAGE_VAE_FILE, P_H3_IMAGE_VAE_INT8_FILE, query_p_h3_image_def)
@@ -1239,12 +1236,9 @@ class family_handler:
                 "lightvae": {"name": "LightVAE Lite BF16", "video_vae_file": VIDEO_VAE_LIGHT_FILE, "x2_vae_file": X2_VAE_FILE},
                 "lightvae_int8": {"name": "LightVAE Lite INT8 ConvRot", "video_vae_file": VIDEO_VAE_LIGHT_INT8_FILE, "x2_vae_file": X2_VAE_INT8_FILE},
                 "sol_int8": {"name": "Sol VAE INT8 ConvRot", "video_vae_file": VIDEO_VAE_SOL_INT8_FILE, "x2_vae_file": X2_VAE_INT8_FILE},
-<<<<<<< HEAD
                 "crisp_int8": {"name": "CrispVAE INT8 ConvRot (local)", "video_vae_file": VIDEO_VAE_CRISP_INT8_FILE, "x2_vae_file": X2_VAE_INT8_FILE},
                 "crisp_bf16": {"name": "CrispVAE BF16 (local)", "video_vae_file": VIDEO_VAE_CRISP_BF16_FILE, "x2_vae_file": X2_VAE_FILE},
-=======
                 "livevae_int8": {"name": "LiveVAE INT8 ConvRot", "video_vae_file": LIVEVAE_INT8_FILE, "x2_vae_file": X2_VAE_INT8_FILE},
->>>>>>> 49103565eac769ce70664ba3593d933d8c979def
             },
             "system_configs3": {
                 "_id": "priority", "_name": "DiT Denoising Priority",
