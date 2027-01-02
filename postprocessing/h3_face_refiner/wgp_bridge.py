@@ -35,7 +35,6 @@ class H3Engine:
 
         self.job = job
         context = job.loaded_model_context
-<<<<<<< HEAD
         if context is None:
             import wgp
             context = wgp.get_loaded_model_context()
@@ -81,11 +80,7 @@ class H3Engine:
             self._on_demand_offloadobj = _offloadobj
             print(f"[FaceRefine] Loaded page model '{page_model_type}' for face refinement (no default model download)")
         else:
-            self.hybrid_h3 = (context is not None and context.model_family == "minimax_h3")
-=======
-        self.hybrid_h3 = context is not None and _hybrid_h3(context)
-        if context is None or self.hybrid_h3:
->>>>>>> 49103565eac769ce70664ba3593d933d8c979def
+            self.hybrid_h3 = context is not None and _hybrid_h3(context)
             load_model(context if self.hybrid_h3 else None)
             self.pipeline = RUNTIME.model
             self.model_type = DEFAULT_MODEL_TYPE
@@ -330,18 +325,11 @@ class H3FaceRefinerBridge(FaceRefinerBridge):
             wgp.download_file(model_def[REF_TURBO_LORA_KEY], path, gen=resolve_download_gen())
         return path
 
-<<<<<<< HEAD
-    def _download_extras(self, wgp):
-        if self.config().get("model_mode") == "current":
-            return
-        model_def = self._private_model_def(wgp)
-        transformer = wgp.get_model_filename(DEFAULT_MODEL_TYPE, wgp.transformer_quantization, wgp.transformer_dtype_policy, model_def=model_def)
-        wgp.download_models(transformer, DEFAULT_MODEL_TYPE, 0, -1, model_def=model_def)
-        text_encoder_urls = wgp.get_model_recursive_prop(DEFAULT_MODEL_TYPE, "text_encoder_URLs", return_list=True, model_def=model_def)
-        text_encoder = wgp.get_model_filename(DEFAULT_MODEL_TYPE, wgp.text_encoder_quantization, wgp.transformer_dtype_policy, URLs=text_encoder_urls)
-        wgp.download_models(text_encoder, DEFAULT_MODEL_TYPE, 2, -1, force_path=model_def["text_encoder_folder"], model_def=model_def)
-=======
     def _download_files(self, wgp, process_files, spatial_upsampling, generation_model_type, loaded_model_context):
+        if self.config().get("model_mode") == "current":
+            for definition in ASSET_DOWNLOAD_DEFS:
+                process_files(**definition)
+            return
         from models.minimax_h3.minimax_h3_handler import family_handler
 
         # A previous task's loaded model says nothing about the upcoming generation.
@@ -367,7 +355,6 @@ class H3FaceRefinerBridge(FaceRefinerBridge):
             text_encoder = wgp.get_model_filename(DEFAULT_MODEL_TYPE, wgp.text_encoder_quantization, wgp.transformer_dtype_policy, URLs=model_def["text_encoder_URLs"])
             wgp.download_models(text_encoder, DEFAULT_MODEL_TYPE, 2, -1, force_path=model_def["text_encoder_folder"], model_def=model_def, gen=gen)
         self._ensure_turbo(wgp)
->>>>>>> 49103565eac769ce70664ba3593d933d8c979def
 
     def open_engine(self, job: FaceRefineJob):
         return H3Engine(self, job)
