@@ -73,7 +73,7 @@ if os.environ.get("MMGP_GRAPH_CXX_PYTREE", "1") != "0":
     except ImportError:
         pass  # optree is optional in PyTorch
 
-MAX_KEYS = 8  # graphs kept per block, the least recently used dropped first: weight locations, CFG branches of other lengths, resolutions
+MAX_KEYS = 12  # graphs kept per block, the least recently used dropped first: weight locations, CFG branches of other lengths, resolutions
 # Graphs kept between generations: the number of generation settings whose graphs a model keeps when its blocks unload, the most recently
 # used ones (a setting: the passes of the blocks between two loads, each the shape of the largest block argument, e.g. a resolution, a
 # stage, a guidance branch); 0 captures them again at each generation. A kept graph replays
@@ -283,10 +283,12 @@ def free_buffer(owner, shape, dtype, device):
     its own output (pooled())."""
     from . import allocator
     graphs = _graphs(owner) if _scope.depth and not _recording_here() and allocator.active == "vmm" else None
-    if graphs is None or _gated() is not None or graphs.disabled is not None or not graphs.scratch_ready():
+    if graphs is None or _gated() is not None or graphs.disabled is not None:
+        return None
+    if not graphs.scratch_ready() and not graphs.prepare_input_resume(owner, shape, dtype, device):
         return None
     if graphs.suspended:
-        graphs._resume()
+        graphs._resume_input_pool(owner, shape, dtype)
     return graphs.free_buffer(shape, dtype, device)
 
 
@@ -327,23 +329,38 @@ def scratch(*owners):
             raise RuntimeError("A scratch stage kept an activation that a CUDA graph replay would overwrite")
 
 
-def pooled(owner, fn, *args, **kwargs):
+def pooled(owner, fn, *args, existing_pool_only=False, **kwargs):
     """Run an eager stage beside the graphed blocks of `owner`'s model (its input preparation, its output head) on the idle memory of the
     model's graph pool, where its temporaries would otherwise add to the pool's memory.
 
     Call inside scope(); fn runs normally while the model's graphs are off. The stage keeps nothing but its
     outputs (no cache filled, no tensor stored elsewhere: checked). Its tensor outputs leave the pool before any graph replays: a
     large one (a hidden state) moves into the free static buffer of its signature, which the next block then reads without a copy,
-    the others move to ordinary memory.
+    the others move to ordinary memory. Set existing_pool_only for a post-tower stage that must not
+    create a separate arena when the tower ran without graphs.
     """
     from . import allocator
     graphs = _graphs(owner) if _scope.depth and not _recording_here() and allocator.active == "vmm" else None
     # An output head finishing a paused pass can use the restored scratch space
     # even before the next preload cycle. A second workspace could evict weights.
-    if graphs is None or _gated() is not None or graphs.disabled is not None or not (
-            graphs.scratch_ready() or graphs.resuming_forward and graphs.resumable(owner)):
-        return fn(*args, **kwargs)
-    return graphs.pooled(fn, args, kwargs)
+    if graphs is None:
+        reason = "outside a graph scope" if not _scope.depth else "no graph manager for this owner"
+    elif (gate := _gated()) is not None:
+        reason = f"graph gate: {gate}"
+    elif graphs.disabled is not None:
+        reason = f"graphs disabled: {graphs.disabled}"
+    elif existing_pool_only and graphs.pool is None:
+        reason = "no existing graph pool"
+    elif graphs.scratch_ready() or graphs.resuming_forward and graphs.resumable(owner):
+        return graphs.pooled(fn, args, kwargs)
+    else:
+        reason = "graph scratch unavailable"
+    if allocator.active == "vmm" and not _recording_here():
+        from .allocator import debug
+        if debug.watching_graphs():
+            with debug.pooled_fallback(reason):
+                return fn(*args, **kwargs)
+    return fn(*args, **kwargs)
 
 
 def register_state(owner, name, tensors, holders=()):
@@ -364,7 +381,7 @@ def register_state(owner, name, tensors, holders=()):
             and len(previous_holders) == len(holders) and all(a is b for a, b in zip(previous_holders, holders))):
         return
     if previous is not None:
-        graphs.clear()
+        graphs.clear(f"registered state replaced ({name})")
     graphs.state[name], graphs.holders[name] = tensors, holders
     graphs.state_ids = {id(t) for state in graphs.state.values() for t in state}
     graphs.holder_ids = {id(h) for state in graphs.holders.values() for h in state}
@@ -385,7 +402,7 @@ def release_state(owner, name=None, drop_graphs=True):
     graphs.state_ids = {id(t) for state in graphs.state.values() for t in state}
     graphs.holder_ids = {id(h) for state in graphs.holders.values() for h in state}
     if drop_graphs:
-        graphs.clear()
+        graphs.clear(f"registered state released ({name})" if name is not None else "all registered state released")
 
 
 def held_like(shape, dtype, device):
@@ -985,11 +1002,22 @@ def _adoptable(tensor, owner):
     # Another manager's static buffer (an output it returned) is never adopted: sharing its storage would keep that output retained,
     # and its graphs would be evicted and captured again at each of their calls.
     from . import allocator
-    static = _static_storages.get(_storage(tensor)) if tensor.is_cuda else None
-    return (type(tensor) is torch.Tensor and tensor.is_cuda and not tensor.requires_grad and tensor.storage_offset() == 0 and
-            torch._debug_has_internal_overlap(tensor) == 0 and tensor.untyped_storage().nbytes() == tensor.numel() * tensor.element_size() and
-            (allocator.owns_tensor(tensor) or allocator.held_mapped(tensor) is not None)  # or a held buffer (its holder keeps it: never reused)
-            and (static is None or static._mm_graphs() is owner))
+    if type(tensor) is not torch.Tensor or not tensor.is_cuda or tensor.requires_grad:
+        return False
+    static = _static_storages.get(_storage(tensor))
+    if static is not None and static._mm_graphs() is not owner:
+        return False
+    # A dynamic StateRing packs disjoint planes (including scales) into a
+    # single held allocation. _buffer_alias preserves each plane's offset.
+    # The ring registers the allocation before parking and forget_storage
+    # evicts every alias before release. Ordinary views have no such owner.
+    if getattr(tensor, "_mm_state_ring", False) and tensor.is_contiguous() and tensor.numel():
+        mapped = allocator.held_mapped(tensor)
+        if mapped is not None:
+            return mapped
+    return (tensor.storage_offset() == 0 and torch._debug_has_internal_overlap(tensor) == 0
+            and tensor.untyped_storage().nbytes() == tensor.numel() * tensor.element_size()
+            and (allocator.owns_tensor(tensor) or allocator.held_mapped(tensor) is not None))
 
 
 def _movable(leaf, static):
@@ -1894,6 +1922,7 @@ class BlockGraphs:
         self.first_calls = []  # verbose 2: (block, warm-up host s, its GPU events, capture host s, reads checked) of first calls, reported once their GPU work is done
         self.reported, self.captures = False, 0
         self.checked = set()  # (block, method, signature) whose capture checked the reads
+        self.buffer_warnings = set()  # only stage names, shapes and dtypes, for this model's lifetime
         self.blas = {}  # (block, method, signature) -> whether its eager warmup used cuBLAS (its capture stream then needs the workspaces)
         self.state = {}  # name -> tensors that the graphs read besides weights and arguments (register_state): kept across clear()
         self.state_ids = set()  # their ids
@@ -1906,13 +1935,13 @@ class BlockGraphs:
             from .allocator import debug
             debug.watch_graphs()
 
-    def clear(self):
+    def clear(self, reason="graph cache cleared"):
         if diagnostics.enabled:
             if getattr(self, "pool", None) is not None:
                 from .allocator import debug
                 debug.graph_pool(self.pool, self.name)
             for key in getattr(self, "entries", ()):
-                diagnostics.discarded(self, key, "graph cache cleared")
+                diagnostics.discarded(self, key, reason)
         # entries: key -> graph; keys: block -> its keys, least recently used first; static: buffers shared by the graphs
         self.entries, self.keys, self.static, self.pool = {}, {}, {}, None
         self.lora_plans, self.lora_host, self.lora_call = {}, set(), None
@@ -2111,6 +2140,27 @@ class BlockGraphs:
         the graphs off."""
         return self.suspended_bytes if self.suspended and self.disabled is None and not any(gate() for gate in _gates) else 0
 
+    def _resume_input_pool(self, owner, shape, dtype):
+        # Check what actually remains when free_buffer brings the pool back. Other resume paths may still need the block.
+        from .auto_preload import finished_input_block
+        manager = self.manager() if self.manager is not None else None
+        block = None
+        if manager is not None and self.adopted_input is not None and self.adopted_input() is not None:
+            _, block = finished_input_block(manager, self.name, owner)
+        if block is None or (size := manager.auto_preload.plans[self.name].sizes.get(block, 0)) < MOVE_BYTES:
+            return self._resume()
+        reason = f"CUDA graph input pool restoration with {size / 2**20:,.1f} MiB of finished streamed weights still live ({block}) for {dtype} {list(shape)}"
+        if diagnostics.enabled:
+            before = diagnostics.graph_memory(self)
+            pointer = diagnostics.streamed_weight_pointer(manager, self.name, block)
+        self._resume()
+        key = ("restore", block, tuple(shape), dtype)
+        if key not in self.buffer_warnings:
+            self.buffer_warnings.add(key)
+            tqdm.write(f"[MMGP] '{self.name}' {reason}. Check weight retirement before pool restoration.")
+        if diagnostics.enabled:
+            diagnostics.graph_buffer(self, reason, before, pointer)
+
     def _resume(self):
         from . import allocator
         self.suspended = False
@@ -2145,6 +2195,8 @@ class BlockGraphs:
     def wrap(self, module, forward):
         def graphed_forward(*args, **kwargs):
             if _scope.depth == 0:
+                if diagnostics.enabled and not _recording_here():
+                    diagnostics.graph(self.name, module, "unscoped")
                 return forward(*args, **kwargs)
             return self.call(module, forward, args, kwargs)
         return graphed_forward
@@ -2317,6 +2369,8 @@ class BlockGraphs:
                 from . import allocator
                 if self.pool is None:
                     self.pool = torch.cuda.graph_pool_handle()
+                if diagnostics.enabled and allocator.active == "vmm":
+                    self._warmup_memory = diagnostics.graph_memory(self)
                 with allocator.graph_warmup(self.pool):
                     plan = allocator.OutputPlan(self.pool)
                     try:
@@ -2347,6 +2401,8 @@ class BlockGraphs:
                                 probe = graph_launch.observe()
                             else:
                                 probe = _no_probe
+                            if diagnostics.enabled:
+                                diagnostics.graph(self.name, module, "warmups")
                             with probe as sample, blas if blas is not None else _no_probe:
                                 out, consumed = _execute_lifetimes(forward, args, kwargs, lifetimes, leaves)
                             if blas is not None:
@@ -2403,7 +2459,9 @@ class BlockGraphs:
                         if entry:
                             if diagnostics.enabled:
                                 diagnostics.created(self, module, key, keys, _KEY_PARTS, copied)
-                                if not copied:
+                                if copied:
+                                    diagnostics.graph(self.name, module, "late")
+                                else:
                                     self._explain_recording(module, key, entry, declaration, pattern, args, kwargs)
                             self.entries[key] = entry
                             entry.pass_key = _pass_of(module, leaves)
@@ -2432,6 +2490,7 @@ class BlockGraphs:
                     finally:
                         self.__dict__.pop('_capture_lifetimes', None)
                         self.__dict__.pop('_capture_output_plan', None)
+                        self.__dict__.pop('_warmup_memory', None)
                         plan.close()
             if entry:
                 keys[key] = None
@@ -2496,6 +2555,21 @@ class BlockGraphs:
         # input or scratch. An eager producer must still be able to fill the existing input.
         return self.ready() or (not self.suspended and not self.parked and self.adopted_input is not None
                                 and self.adopted_input() is not None and bool(self.entries))
+
+    def prepare_input_resume(self, owner, shape, dtype, device):
+        # A returning model can need its input before the first block settles the weight plan.
+        # Allocating it again beside the pool can make restoring that same pool impossible.
+        # Only the matching, unborrowed input qualifies. This grants no permission to replay.
+        if not self.suspended or self.parked or self.resuming_forward or not self.entries or self.adopted_input is None:
+            return False
+        tensor = self.adopted_input()
+        if tensor is None or tensor.shape != tuple(shape) or tensor.dtype != dtype or not tensor.is_contiguous():
+            return False
+        device = torch.device(device)
+        if device.type != "cuda" or tensor.device.index != (torch.cuda.current_device() if device.index is None else device.index) or not _unshared(tensor):
+            return False
+        manager = self.manager() if self.manager is not None else None
+        return manager is not None and manager._prepare_graph_input(self.name, owner)
 
     def free_buffer(self, shape, dtype, device):
         # free_buffer(): the first static buffer of this contiguous signature that no caller holds
@@ -2703,7 +2777,13 @@ class BlockGraphs:
                         raise RuntimeError(f"{label}: output {i} must alias input {alias}")
             writable = {expected.positions[i] for i in expected.mutated}
             for index, (value, original) in enumerate(zip(copied, leaves)):
-                if index not in writable and isinstance(value, torch.Tensor) and not torch.equal(value, original):
+                if index in writable or not isinstance(value, torch.Tensor) or value is original:
+                    continue
+                # Packed cache bytes can represent NaNs in the enclosing
+                # floating dtype. Compare their exact bits, including padding.
+                if (value.shape != original.shape or value.dtype != original.dtype
+                        or not torch.equal(value.contiguous().reshape(-1).view(torch.uint8),
+                                           original.contiguous().reshape(-1).view(torch.uint8))):
                     raise RuntimeError(f"{label}: also mutated input {index}")
         outputs = [leaf.clone() if isinstance(leaf, torch.Tensor) else leaf for leaf in _flatten(out)[0]]
         state = []
@@ -3363,6 +3443,19 @@ class BlockGraphs:
             tensor.set_(copy, tensor.storage_offset(), tensor.shape, tensor.stride())
         return False
 
+    def _warmup_duplicate(self, module, source, pointer):
+        size = source.numel() * source.element_size()
+        if size < MOVE_BYTES:
+            return
+        stage = type(module).__qualname__
+        key = ("warmup", stage, tuple(source.shape), source.dtype)
+        reason = f"Duplicate CUDA graph warmup output in {stage} - {size / 2**20:,.1f} MiB {source.dtype} {list(source.shape)} moved into an existing static buffer"
+        if key not in self.buffer_warnings:
+            self.buffer_warnings.add(key)
+            tqdm.write(f"[MMGP] '{self.name}' {reason}. Consider writing directly into cuda_graphs.free_buffer() when safe.")
+        if diagnostics.enabled:
+            diagnostics.graph_buffer(self, reason, self._warmup_memory, pointer)
+
     def _capture(self, module, forward, leaves, spec, signature, extras, extra_signature, warm_output, static_key, buffers, adopt_outputs, blas=False):
         from . import allocator
         entry = _Graph()
@@ -3389,6 +3482,8 @@ class BlockGraphs:
             if (source is not None and not _same_buffer(source, buffer) and key in known and allocator.active == "vmm" and allocator.in_pool(source, self.pool)
                     and torch._C._storage_Use_Count(source.untyped_storage()._cdata) == 2 and (key not in self.borrowed or _unshared(buffer))):
                 warmup_pointer = source.untyped_storage().data_ptr()
+                if plan is not None:
+                    self._warmup_duplicate(module, source, warmup_pointer)
                 self._move(key, source)
                 if plan is not None:
                     plan.bind_to(warmup_pointer, buffer)

@@ -33,7 +33,7 @@ This is different from a **Deepy Prime session workspace**, which is a real fold
 
 In **Configuration > Outputs**, set **Default Storage for New Workspaces** to **Dedicated Folder per Workspace** to give new workspaces independent media folders. Images, videos, audio and 3D outputs go into that workspace's folder. Imports and copies from other workspaces create independent files, including known companion files. This uses more disk space but makes projects easier to back up independently. Existing workspaces keep their current mode.
 
-The **Shared Video/Image/Audio/3D Output Folder** fields remain visible: existing shared workspaces continue using them even when new workspaces use dedicated folders.
+Expand **Shared Workspace Output Folders** in **Configuration → Outputs** to edit the video, image, audio and 3D paths. This section starts collapsed. Existing shared workspaces keep using these paths even when new workspaces use dedicated folders.
 
 **Workspaces Root** contains the workspace definitions and the default dedicated folders. New folders use the workspace name, with a number such as **My Project (2)** only when necessary. Characters that cannot be used in filenames are replaced. Renaming a workspace updates its name and JSON filename while keeping its media folder stable. The workspace selector uses 🔗 for shared output folders and 📁 for a dedicated folder. Deepy, MCP and custom icons carry a small storage badge. Showrunner, Avatar and Studio always use dedicated folders and keep their app icons alone. Hover over the selector to see the storage mode.
 
@@ -52,6 +52,8 @@ The main gallery lists your own workspaces and one current or recent workspace e
 For each category, the picker favors a live session, then the current conversation, then the most recently used session. It uses gallery activity for older workspaces without a session timestamp. The visible rows are sorted by most recent gallery activity, with alphabetical order for ties. Creating a workspace or changing the list or order of media counts as activity. Selecting or renaming a workspace leaves its activity time unchanged.
 
 Showrunner and Studio use production titles. Avatar uses the cast names. A number such as **(2)** distinguishes galleries that would otherwise have the same name. You can rename a gallery without changing the app's project folder or session ID.
+
+**Deepy Jobs** uses one shared **Scheduled Jobs** gallery. In Deepy History, choose **Deepy Jobs** to browse the saved conversation for each job. Deleting the workspace leaves jobs, conversations, publications and files in place. The next run recreates the workspace.
 
 - Select a workspace to replace both galleries with its saved collection.
 - Click **+** to create a new, empty workspace.

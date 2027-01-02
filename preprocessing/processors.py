@@ -112,6 +112,8 @@ def prepare_generation_assets(model_def, base_model_type, settings, server_confi
     guide = settings.get("video_guide")
     has_guide = guide is not None or settings.get("image_guide") is not None
     definitions = []
+    if model_def.get("streaming_pose") and "P" in video_mode and (has_guide or settings.get("camera_guide") is not None):
+        process_files_def_if_needed(query_preprocessor_download_def("pose", server_config), gen=settings.get("gen"))
     if model_def.get("minimax_h3_refvsr_lora") and int(settings.get("guidance_phases") or 1) == 2:
         from models.minimax_h3.constants import refvsr_phase_2
         if refvsr_phase_2(settings):

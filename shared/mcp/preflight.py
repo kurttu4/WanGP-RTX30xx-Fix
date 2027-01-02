@@ -10,9 +10,9 @@ import subprocess
 import time
 from pathlib import Path
 
-from shared import extra_settings, resolutions
+from shared import extra_settings, media_process, resolutions
 from shared.api import apply_media_flag_defaults, apply_video_length_duration
-from shared.utils.frame_scheduler import fit_video_length, has_slash_commands, normalize_frame_count
+from shared.utils.frame_scheduler import fit_video_length, frames_from_seconds, has_slash_commands, normalize_frame_count
 from shared.utils.virtual_media import strip_virtual_media_suffix
 from shared.utils.svg_files import open_image
 
@@ -28,6 +28,10 @@ def effective_settings(session, supplied):
     if session.get_model_def(model_type) is None:  # a model type merged into others (3D stage models + post-processors)
         model_type = session._ensure_runtime().module.convert_retired_model_type(supplied)
     model_def = session.get_model_def(model_type)
+    from shared.deepy.model_downloads import for_session
+    access = for_session(session)
+    if access is not None:
+        access.require(model_type)
     normalized = copy.deepcopy(supplied)
     apply_media_flag_defaults(normalized, model_def)
     apply_video_length_duration(normalized, model_def)
@@ -68,7 +72,7 @@ def input_metadata(session, settings, explicit):
                 record.update(zip(("width", "height"), upright_size(image)))
         elif record["media_type"] in {"audio", "video"}:
             if probe:
-                process = subprocess.run([str(probe), "-v", "error", "-show_entries", "stream=codec_type,width,height,sample_rate,channels,avg_frame_rate:format=duration", "-of", "json", str(path)], stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=15)
+                process = media_process.run([str(probe), "-v", "error", "-show_entries", "stream=codec_type,width,height,sample_rate,channels,avg_frame_rate:format=duration", "-of", "json", str(path)], stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=15)
                 if process.returncode:
                     record["metadata_unavailable"] = process.stderr[-500:]
                 else:
@@ -256,7 +260,7 @@ def preflight(session, prepare_generation, prepare_postprocess, settings=None, m
                 names = {str(item): given for _, item, given in given_media(supplied, explicit)}
                 given_roles = {role for role, _, _ in given_media(supplied, explicit) if explicit.get(role) is not None}  # their only change is the reference resolved to a file
                 task["active_modes"] = {key: effective.get(key, "") for key in ("image_prompt_type", "video_prompt_type", "audio_prompt_type")}
-                task["declared_limits"] = {key: schema[key] for key in ("frames_minimum", "frames_maximum", "frames_steps", "sliding_window") if schema.get(key) is not None}
+                task["declared_limits"] = {key: schema[key] for key in ("frames_minimum", "frames_maximum", "frames_steps", "max_duration_seconds", "sliding_window") if schema.get(key) is not None}
                 resolution = effective.get("resolution")
                 if resolution and not (model_def.get("audio_only") or model_def.get("mesh_outputs")):
                     task["requested_dimensions"] = dict(zip(("width", "height"), map(int, resolution.split("x"))))
@@ -284,8 +288,12 @@ def preflight(session, prepare_generation, prepare_postprocess, settings=None, m
                         task["checks_unavailable"].append("Initial dimensions depend on reference/control inputs and are resolved during generation.")
                     task["sizing"]["scope"] = "Initial canvas/input sizing, before model-specific processing or optional upscaling; later windows may use other inputs."
                 fps = _planning_fps(effective, schema.get("fps"))
+                if fps and "max_duration_seconds" in schema:
+                    task["declared_limits"]["frames_maximum"] = frames_from_seconds(schema["max_duration_seconds"], fps, model_def)
                 if effective.get("video_length") and fps and not (model_def.get("audio_only") or model_def.get("image_outputs") or model_def.get("mesh_outputs")):
                     task["requested_video"] = {"frames": int(effective["video_length"]), "fps": float(fps), "duration_seconds": round(int(effective["video_length"]) / float(fps), 3)}
+                    if "max_duration_seconds" in schema and task["requested_video"]["frames"] > task["declared_limits"]["frames_maximum"]:
+                        report["diagnostics"].append({"severity": "warning", "task": index, "message": f"Requested video exceeds the model's {schema['max_duration_seconds']:g}-second maximum ({task['declared_limits']['frames_maximum']} frames at {fps:g} fps)."})
                     if model_def.get("sliding_window") and effective.get("image_mode", 0) == 0:
                         if any(flag in effective.get("image_prompt_type", "") for flag in "VL"):
                             task["checks_unavailable"].append("The window plan of a continued video depends on its retained source frames and is resolved during generation.")
@@ -354,5 +362,5 @@ def preflight(session, prepare_generation, prepare_postprocess, settings=None, m
     report["queue"] = session.list_queue()
     if detail == "summary":
         report["queue"] = {key: value for key, value in report["queue"].items() if key.endswith("_count")}
-    report["runtime_config"] = {key: config[key] for key in ("transformer_quantization", "text_encoder_quantization", "mixed_precision", "vae_precision", "profile", "attention_mode") if key in config}
+    report["runtime_config"] = {key: config[key] for key in ("transformer_quantization", "q4_preference", "text_encoder_quantization", "mixed_precision", "vae_precision", "profile", "attention_mode") if key in config}
     return report

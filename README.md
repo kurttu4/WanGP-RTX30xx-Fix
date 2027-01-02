@@ -99,6 +99,67 @@ WanGP is a one-stop super app for open-source generative models: create videos, 
 
 
 ## 🔥 Latest Updates
+## 31st of December 2026: WanGP v24.20 - Eve of a New Era
+
+### New Models
+
+- **MAGI-2 Full 482B**: this big baby (482B parameters!) generates **30-second videos with synchronized stereo sound** from text, a start image or image, video and audio references, using **12 GB of VRAM**, or **8 GB with a speed penalty**. WanGP's unique VRAM optimisations keep memory usage under control and your GPU busy while your PC reads the huge MAGI-2 checkpoint.
+
+  Pick **Q4** for NVFP4, W4A8 ConvRot or INT4 ConvRot (**around 250 GB**), or shrink downloads to **as little as 113 GB** and reduce disk reads with **QTIP Q2**.
+
+  Start with **16 steps**, accelerate with **Warped Euler + AB2 Audio (10 Steps)**, or use the **DMD2 v3 6 Steps** LoRA profile; choose 8 steps with that profile for Q1.5 or finer detail.
+
+  **WanGP Bonus**: calibrated scales improve the precision of widely available Q4 checkpoints for only about **0.5% extra storage**.
+
+  **Q4 Activations** offers a **Faster** option that can deliver a **10–20% speedup** at the cost of some precision.
+
+- **Vidu S3 Live VTuber — Become Your Character**: bring a portrait to life with **your webcam, voice and gestures**, or a recorded performance. **Auto Alignment** fits your pose to the portrait, even in close-up. WanGP adds **Lower Latency**, live directions and compatible **DLSS upscaling/frame generation**. Start with **Q4 at 480p** and **VRAM Preload**.
+
+- **Mundus — Step Inside Your Ideas**: turn a description, up to **four photos** or a **360° panorama** into a 3D Gaussian splat world. Build a scene in **8 steps with Fast**, or choose **Dev** and **Recover Hidden Surfaces** to fill gaps with up to eight camera moves before saving. **Walk through it with WASD**, look around and return later.
+
+### Performance
+
+- **Sage3 GP Upgrade**:  Sage3 (RTX50xx only, sorry) gets a 60% speed boost and a slight precision improvement at the same time.
+
+### Deepy
+
+- **Put Your Documents to Work**: drop scripts, PDFs, Office files or notes into **Deepy Prime**. Give **Showrunner** a shot list or discuss a document with **Soulmancer** characters. Preview text and keep originals with saved or exported sessions. Up to **50 MiB per file**. [Guide](docs/DEEPY.md#attach-documents-in-deepy-prime).
+
+- **Your Creative History, in One Place**: search chats from **Prime, Deepy Jobs, Showrunner, Soulmancer and WanDini** while a render runs. Browse conversations, media and files; reuse assets in your current draft or jump back to the original project. Archive, restore or resume personal sessions. [History](docs/DEEPY.md#browse-and-manage-saved-prime-sessions).
+
+### Soulmancer
+
+- **Less Waiting, More Conversation**: **Speculative Replies** can prepare an answer while you pause, including speech and video when resources allow. Keep talking and the draft is discarded. Enabled by default with local Deepy, live transcription and automatic microphone modes; uses extra GPU work during pauses. [Settings](docs/SOULMANCER.md#settings).
+
+- **Keep Your Whole Portrait**: solo conversations fit the video to your photo, extending edges where needed. Groups share a frame size; similar portrait proportions work best.
+
+
+## 27th of December 2026: WanGP v24.10 - Leftovers...
+
+### New Models
+
+- **Loxi-Edit 1.3B**: replace a performer in a video or live camera feed with the character in a reference photo. Keep one person's head, shoulders and upper body in view. **Tiny VAE** is the default for faster input and output; choose the original **Wan 2.1** codecs for more faithful motion and detail. Available in **BF16, INT8 ConvRot and Q4**, with a **Realtime Tiny VAE** preset and a Q4 **Close-Up Camera (W4A8)** preset for tight framing that leaves the original face visible.
+
+- **LiveVAE for H3 and Wan 2.2**: choose **LiveVAE INT8 ConvRot** in **Video VAE** for faster encoding and decoding on supported **MiniMax H3** models and **Wan 2.2 5B, Lucy Edit and Kiwi Edit**. The Wan models also offer the original encoder with the LiveVAE decoder to preserve reference conditioning. Fine textures and motion can differ from the original VAE.
+
+### Soulmancer
+
+- **Direct the Performance**: ask a character to wave while speaking, bow before answering, or perform a short silent sequence. Deepy can direct up to **six movements per line**, lasting up to **15 seconds** in total. Live conversations stay in close-up, and characters keep their outfits and settings until you or the story changes them. You can interrupt actions just like speech. [Actions and appearance](docs/SOULMANCER.md#showing-things-to-the-characters).
+
+### Quality of Life
+
+- **Q4 Autoselect**: **Loxi-Edit, WearAct, Vidu S3 Editing Mini and Vidu S3 Avatar Mini** now offer a single **Q4** model choice. **Configuration > Performance > Q4 Transformer Preference** selects the format: **Auto** prefers **W4A4** on Turing GPUs with Tensor Cores, Ampere and Ada, or **NVFP4** on Blackwell. Choose **W4A8** for more accurate quantization at a slight speed cost. Soulmancer's Q4 choices follow the same preference within their available formats. Install **WGPKernels 1.9.0** for W4A4 acceleration. [Q4 settings](docs/SETTINGS.md#choosing-q4-transformer-weights).
+
+- **Online / Offline Switch**: enable **Configuration > General > Show Online / Offline Switch** to control new model and asset downloads from the app bar. The switch applies to every window of the running server until restart. Starting with **`--offline`** locks it to Offline. [Offline mode](docs/CLI.md#offline-mode).
+
+- **Postprocessor Filters**: choose which interpolation, upscaling, visual refinement, audio and 3D tools appear under **Configuration > Models > Selectable Postprocessors**. Their menus and Extension settings follow your selection; leave a category empty to show all compatible tools. Click **i** to compare processors. Saved settings can still restore a hidden processor for that form. [Model and processor selection](docs/MODELS.md#model-switching-and-custom-models).
+
+- **Check Disk Space Before Downloading**: WanGP checks the combined size of missing model files on each destination drive before starting a download batch. If space is short, it reports how much to free. Servers that do not report every file size get a warning and a check of the known sizes.
+
+### Deepy
+
+- **Control Deepy's Downloads**: **Ask Deepy > Settings > Templates Settings used by Tools > Allow Model Downloads** offers **All Models**, **My Selection and Default Templates**, or **No Downloads**. Installed models remain available in every mode. The policy covers Prime, Zero and Showrunner generation jobs; manual generation keeps its own behavior. Offline mode temporarily enforces No Downloads. Prime also prefers an installed model when other selection criteria tie. [Download policy](docs/DEEPY.md#allow-model-downloads).
+
 ## 24th of December 2026: WanGP v24.00 - Goodies Time !
 
 - **Christmas Theme**: snow settles on buttons and menus while WanGP is idle; click to shake it loose. Trees and a snowman join the app bar, and snowfall pauses during generation. Hover over the trees to switch the snow off, or choose **Off / Always** in **Configuration > General > Christmas Decorations**. 
@@ -563,7 +624,7 @@ Choose a guided installation method from the list below.
 
 1. **[Bat/SH scripts](#one-click-batsh-script-auto-installer)** — install and maintain WanGP from the included scripts.
 2. **[Pinokio](#one-click-installers)** — use the community installer in Pinokio.
-3. **[WanGP Manager](#wangp-manager-experimental-windows)** — the experimental official Windows app for guided installation, launching, updates and rollback.
+3. **[WanGP Manager](#wangp-manager)** — the experimental desktop app for guided installation, launching, updates and rollback on Windows and Linux.
 
 Manual installation instructions follow these options below.
 
@@ -621,21 +682,13 @@ Use this script to manage and switch between your sandboxed environments safely.
 
 In [Pinokio](https://pinokio.computer/), use the *wan2gp* or *wan2gp-amd* community script by **Morpheus**.
 
-### WanGP Manager (Experimental, Windows)
+<a id="wangp-manager-experimental-windows"></a>
 
-**WanGP Manager is an experimental Windows x64 app.** It guides you through choosing an installation folder, a WanGP version and the recommended profile for your detected GPU. It installs Python and dependencies for you, then lets you launch WanGP in its own app window or your browser. You can also update a managed installation, try an older build or roll back to a saved version.
+### WanGP Manager
 
-**Download:** [WanGPManager.exe](https://github.com/deepbeepmeep/WanGP/releases/latest/download/WanGPManager.exe). This permanent link downloads the latest Manager release.
+Download the experimental desktop app for [Windows x64](https://github.com/deepbeepmeep/WanGP/releases/latest/download/WanGPManager.exe) or [Linux x86_64](https://github.com/deepbeepmeep/WanGP/releases/latest/download/WanGPManager-x86_64.AppImage). Open **Install / Add** to set up WanGP with the recommended GPU profile or register an existing installation.
 
-**WanGP Manager 0.1.26** stores installation previews and the dependency cache on the destination drive. Open **Storage** to check folder sizes, prune caches or forget a removed installation without deleting any files. Reconnect offline drives before cleaning up shared environments.
-
-Run `WanGPManager.exe`, open Manager and follow **Install / Add**. Already have WanGP? Choose **Use existing installation** at the top, browse to its folder and let Manager detect its saved, `env_uv` or venv environment. You can also select a Conda environment. Registration leaves your packages unchanged. Existing-installation updates require a Git checkout and a Conda or virtual environment.
-
-On Windows and Linux, **Overview** shows separate update statuses for WanGP and Manager. Choose **Start WanGP** or, when a new build is available, **Update & Start**. Under **Update WanGP → Saved versions and rollback**, you can pin a working version, check disk usage and optionally limit how many older versions to keep. See the [installation guide](docs/INSTALLATION.md) for details.
-
-To update **Manager itself**, download the same installer, close Manager and run it. **Update in place** is selected for upgrades; it preserves your installation list and preferences. You do not need to uninstall first. **Preferences → Check for Manager updates** checks for a newer installer.
-
-The official [WanGP repository](https://github.com/deepbeepmeep/WanGP) is selected by default. Model downloads, generation and Deepy remain in WanGP's web interface. To reuse existing checkpoints, add all of your checkpoint folders in WanGP's configuration.
+The [WanGP Manager guide](docs/WANGP_MANAGER.md) covers installation, launching, updates, rollback and disk cleanup.
 
 ### Manual installation: (for RTX20xx - RTX50xx)
 
@@ -699,7 +752,7 @@ scripts\gputrim.cmd
 Trimming briefly applies memory pressure to encourage Windows to move idle GPU allocations to system RAM, then releases its allocations and displays updated usage. It can briefly stall GPU applications, and savings are not guaranteed. By default, it refuses if a process other than the Windows desktop compositor uses more than 1 GB; close GPU-heavy applications before retrying.
 
 #### Update the application (stay in the current python / pytorch version):
-In WanGP Manager, choose **Update & Start** on **Overview**. To review an available update without launching, choose **Update WanGP → Review update** and confirm **Update WanGP**. For another guided installer, use its update action or the included update script.
+In [WanGP Manager](docs/WANGP_MANAGER.md#update-wangp), choose **Update & Start** on **Overview**. To review an available update without launching, choose **Update WanGP → Review update** and confirm **Update WanGP**. For another guided installer, use its update action or the included update script.
 
 For a manual installation, get in the directory where WanGP is installed and:
 ```bash
@@ -775,7 +828,7 @@ This automated script will:
 
 ## 📦 Installation
 
-See the [guided installation methods](#-quick-start), including **[WanGP Manager (Experimental, Windows)](#wangp-manager-experimental-windows)** and its permanent download link. The guides below cover manual installation and optional components.
+For guided setup, see the [WanGP Manager guide](docs/WANGP_MANAGER.md) or [other installation methods](#-quick-start). The guides below cover manual installation and optional components.
 
 ### Nvidia
 For detailed installation instructions for different GPU generations:

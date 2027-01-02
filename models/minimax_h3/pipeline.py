@@ -432,6 +432,7 @@ def _pil_to_video(image):
 
 class MiniMaxH3Pipeline:
     refinement_api = "masked_video_sigma_v1"
+    yimu = False
 
     def __init__(self, transformer, text_encoder, video_vae, audio_vae, latent_upscaler=None, reference_mode=False, audio_only=False, dtype=torch.bfloat16, fixed_prompt=None, image_model=None, remake_mode=None):
         self.dwd_lora = None  # pi-H3 DWD: the URL of its built-in LoRA (handler)
@@ -446,8 +447,11 @@ class MiniMaxH3Pipeline:
         if video_vae.upsampling:
             # Masked refiners require a decoder that preserves the input dimensions.
             self.refinement_api = None
-        self.video_encoder = torch.nn.ModuleDict({"encoder": video_vae.encoder, "quant_conv": video_vae.quant_conv})
-        self.video_decoder = torch.nn.ModuleDict({"post_quant_conv": video_vae.post_quant_conv, "decoder": video_vae.decoder})
+        if hasattr(video_vae, "quant_conv"):
+            self.video_encoder = torch.nn.ModuleDict({"encoder": video_vae.encoder, "quant_conv": video_vae.quant_conv})
+            self.video_decoder = torch.nn.ModuleDict({"post_quant_conv": video_vae.post_quant_conv, "decoder": video_vae.decoder})
+        else:
+            self.video_encoder, self.video_decoder = video_vae.encoder, video_vae.decoder
         # These are profiled as separate MMGP models. Preserve the dtype selected
         # while loading the VAE instead of applying the transformer's global dtype.
         self.video_encoder._convertWeightsFloatTo = None
@@ -618,7 +622,8 @@ class MiniMaxH3Pipeline:
         return self.text_encoder_cache.encode(encode_fn, prompt, device=self.device, cache_keys=cache_key)[0]
 
     def _configure_tiling(self, _tile_size):
-        self.vae.enable_tiling(tile_sample_min_height=256, tile_sample_min_width=256)
+        if hasattr(self.vae, "enable_tiling"):
+            self.vae.enable_tiling(tile_sample_min_height=256, tile_sample_min_width=256)
 
     def _encode_video(self, video, keep_all_latents=False):
         self._check_abort()
@@ -935,6 +940,13 @@ class MiniMaxH3Pipeline:
                  starting_sigma=None, preserve_input_mask_values=False, refinement_mode=False,
                  custom_settings=None, duration_seconds=None, verbose_level=0, dialogue_segment=False, image_mode=0,
                  context_scale=None, overlapped_latents=None, window_start_frame_no=0, batch_size=1, input_custom=None, world_output=None, world_segment=False, decode_audio=True, offloadobj=None, **kwargs):
+        if self.yimu:
+            from .yimu import generate
+            self._set_interrupt_state()
+            self._check_abort()
+            self._configure_tiling(VAE_tile_size)
+            return generate(self, input_prompt, input_ref_images[0], audio_guide, frame_num, height, width, seed,
+                            custom_settings or {}, callback, set_progress_status)
         if self.world is not None and not world_segment:  # a world model: its prompt's segments, or an exploration (world.H3World)
             return self.world.generate(input_prompt, input_custom, world_output, image_start, frame_num, height, width, seed, callback,
                                        {"sampling_steps": sampling_steps, "VAE_tile_size": VAE_tile_size, "set_progress_status": set_progress_status, "attention_sparsity": attention_sparsity, "loras_slists": loras_slists,
